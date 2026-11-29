@@ -5,9 +5,10 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
+import { bundlePlugin } from "../scripts/build.mjs";
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const sourcePath = resolve(projectRoot, "src", "plugin.js");
+const sourcePath = resolve(projectRoot, "src", "index.js");
 const distPath = resolve(projectRoot, "dist", "chksz.splayer-source.js");
 const parityScript = resolve(projectRoot, "scripts", "check-dist.mjs");
 const artifactScript = resolve(projectRoot, "scripts", "check-artifact.mjs");
@@ -19,21 +20,20 @@ const runScript = (script, ...args) =>
     encoding: "utf8",
   });
 
-test("parity check accepts identical bytes and rejects a stale artifact", () => {
+test("parity check accepts rebundled bytes and rejects a stale artifact", async () => {
   const tempRoot = mkdtempSync(resolve(tmpdir(), "splayer-release-seam-"));
   const tempSourcePath = resolve(tempRoot, "src.js");
   const tempDistPath = resolve(tempRoot, "dist.js");
 
   try {
-    const sourceText = readFileSync(sourcePath);
-    writeFileSync(tempSourcePath, sourceText);
+    const sourceText = await bundlePlugin();
     writeFileSync(tempDistPath, sourceText);
 
-    const matching = runScript(parityScript, tempSourcePath, tempDistPath);
+    const matching = runScript(parityScript, sourcePath, tempDistPath);
     assert.equal(matching.status, 0, matching.stderr);
 
     writeFileSync(tempDistPath, Buffer.concat([sourceText, Buffer.from("\n")]));
-    const stale = runScript(parityScript, tempSourcePath, tempDistPath);
+    const stale = runScript(parityScript, sourcePath, tempDistPath);
     assert.notEqual(stale.status, 0);
     assert.match(stale.stderr, /differs/i);
   } finally {

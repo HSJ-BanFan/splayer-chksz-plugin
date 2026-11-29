@@ -1,25 +1,26 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { loadPlugin, pluginSource } from "./plugin-host.js";
+import { loadPlugin } from "./plugin-host.js";
+import { loadModulePlugin } from "./module-host.js";
+import { SOURCE_POLICIES as sourcePolicies } from "../src/providers/chksz/policies.js";
 
-test("resolution core exposes a narrow playback resolver and normalizes nested URL expiry", async () => {
-  const { resolutionCore } = loadPlugin({
+test("router exposes playback and metadata capabilities and normalizes nested URL expiry", async () => {
+  const { router } = loadModulePlugin({
     response: {
       status: 200,
       body: { data: { url: " https://cdn.example.test/song.mp3 ", expires_at: "1800000000" } },
     },
   });
-  assert.ok(resolutionCore);
-  assert.deepEqual(Object.keys(resolutionCore), ["resolve"]);
-  const result = await resolutionCore.resolve({ source: "tx", quality: "hq", id: "qq-mid-1" });
+  assert.ok(router);
+  assert.deepEqual(Object.keys(router), ["resolve", "searchMetadata", "getLyric", "getCover"]);
+  const result = await router.resolve({ source: "tx", quality: "hq", id: "qq-mid-1" });
   assert.equal(result.url, "https://cdn.example.test/song.mp3");
   assert.equal(result.quality, "hq");
   assert.equal(result.expire, 1_800_000_000_000);
 });
 
 test("source policies own provider identity and action request strategies", () => {
-  const { sourcePolicies } = loadPlugin({ response: { status: 200, body: {} } });
 
   assert.deepEqual(Object.keys(sourcePolicies), ["wy", "tx", "kg"]);
   assert.equal(sourcePolicies.wy.identity.idParameter, "id");
@@ -168,19 +169,17 @@ test("passes a shared end-to-end timeout budget to music URL requests", async ()
 });
 
 test("reports the resolution timeout when the host ignores the total deadline", async () => {
-  const sourceText = pluginSource.replace(
-    "const RESOLUTION_TIME_BUDGET = 18_000;",
-    "const RESOLUTION_TIME_BUDGET = 20;",
-  );
-  const { handlers } = loadPlugin({
-    sourceText,
-    response: async () => {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      return { status: 200, body: { code: 200, url: "https://cdn.example.test/song.flac" } };
+  let expire, release, started;
+  const ready = new Promise((resolve) => { started = resolve; });
+  const { handlers } = loadModulePlugin({
+    totalBudget: 20,
+    timers: { setTimeout(callback) { expire = callback; return 1; }, clearTimeout() {} },
+    response: () => {
+      started(); return new Promise((resolve) => { release = resolve; });
     },
   });
 
-  await assert.rejects(
+  const rejected = assert.rejects(
     handlers.musicUrl({
       source: "tx",
       quality: "hi-res",
@@ -188,6 +187,10 @@ test("reports the resolution timeout when the host ignores the total deadline", 
     }),
     (error) => error.code === "CHKSZ_RESOLUTION_TIMEOUT",
   );
+  await ready;
+  expire();
+  await rejected;
+  release({ status: 200, body: { code: 200, url: "https://cdn.example.test/song.flac" } });
 });
 
 test("normalises host request timeout errors", async () => {

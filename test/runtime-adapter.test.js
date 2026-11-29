@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { loadPlugin, pluginSource } from "./plugin-host.js";
+import { createRuntimeAdapter } from "../src/core/runtime-adapter.js";
 
 test("VM host accepts explicit source text for alternate runtime scripts", () => {
   const { registration, handlers } = loadPlugin({
@@ -22,9 +23,6 @@ test("VM host accepts explicit source text for alternate runtime scripts", () =>
 });
 
 test("runtime adapter delegates supplied metadata and the four public actions", () => {
-  const { createRuntimeAdapter } = loadPlugin({
-    response: { status: 200, body: {} },
-  });
   const registrations = [];
   const bindings = [];
   const adapter = createRuntimeAdapter({

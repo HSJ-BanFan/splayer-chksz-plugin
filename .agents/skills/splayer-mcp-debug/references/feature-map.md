@@ -1,38 +1,38 @@
 # SPlayer ChKSz Feature Map
 
-Source baseline: `origin/main` at `ab19e09fab8791c87ad4bfe835ace5e97d7cfce7`, inspected on 2026-11-27. This map describes the plugin's registered actions and settings. SPlayer decides when to invoke the plugin.
+Source baseline: the provider modularization branch built from `92910c938872bcc4c34fdcaf46955e1227bbdf15` (including approved v0.9.0 `ab19e09`), inspected on 2026-11-29. This map describes the plugin's registered actions and settings. SPlayer decides when to invoke the plugin.
 
-Every `T` below means the existing `npm test` command, with the linked test files identifying the relevant assertions. These tests run the script in a VM through [loadPlugin](../../../../test/plugin-host.js). HTTP responses, playback addresses, settings, time, and host actions are synthetic. No real account is needed.
+Every `T` below means `npm test`, with linked files identifying the relevant assertions. Unit tests import the modules directly; host integrations run the built distribution in a VM through [loadPlugin](../../../../test/plugin-host.js). HTTP responses, playback addresses, settings, time, and host actions are synthetic. No real account is needed.
 
 All live verdicts in this map are `not_tested`. Source inspection, passing mocks, and historical reports do not establish current platform availability, installed-plugin compatibility, or actual playback.
 
 ## User-visible features
 
-Source-link labels are exact `const` symbols, including symbols inside the resolution core. Test links are relative to this file. The reference check below verifies both.
+Source-link labels are exact function or constant declarations in their linked modules. Test links are relative to this file. The reference check below verifies both.
 
 | ID | Feature and behavior | Source entries | Relevant existing tests | Offline command | Live verdict |
 | --- | --- | --- | --- | --- | --- |
-| F01 | Importable source plugin. Registers `wy`, `tx`, `kg`, four actions, five qualities, and local settings. | [runtimeAdapter](../../../../src/plugin.js), [createRuntimeAdapter](../../../../src/plugin.js) | [runtime-adapter.test.js](../../../../test/runtime-adapter.test.js), [release-seam.test.js](../../../../test/release-seam.test.js) | T | not_tested |
-| F02 | Resolve a platform track to `{ url, quality, expire? }` through `musicUrl`. Each platform keeps its own identifier. | [resolveUrl](../../../../src/plugin.js), [getMusicId](../../../../src/plugin.js), [SOURCE_POLICIES](../../../../src/plugin.js) | [source-routing.test.js](../../../../test/source-routing.test.js), [compatibility-matrix.test.js](../../../../test/compatibility-matrix.test.js), [plugin.test.js](../../../../test/plugin.test.js) | T | not_tested |
-| F03 | Quality selection and downgrade. Tries native alternatives, deduplicates equivalent qualities, and reports served quality when present. Only the specific quality-unavailable 404 or failed delivery permits a lower tier. | [QUALITY_FALLBACKS](../../../../src/plugin.js), [selectQualityCandidates](../../../../src/plugin.js), [resolveOnPlatform](../../../../src/plugin.js), [readServedQuality](../../../../src/plugin.js) | [plugin.test.js](../../../../test/plugin.test.js), [cross-platform.test.js](../../../../test/cross-platform.test.js) | T | not_tested |
-| F04 | `musicLyric` returns original, translated, romanized, and word-level lyric fields. NetEase uses a lyric endpoint. QQ and Kugou use track details. | [getLyric](../../../../src/plugin.js), [requestAction](../../../../src/plugin.js), [buildActionRequest](../../../../src/plugin.js) | [plugin.test.js](../../../../test/plugin.test.js), [quota-routing.test.js](../../../../test/quota-routing.test.js) | T | not_tested |
-| F05 | `musicPic` returns an HTTP(S) cover from supplied metadata, cache, or a request. NetEase uses song details without forwarding the ChKSz key. QQ and Kugou use track details. | [getCover](../../../../src/plugin.js), [requestSongMetadata](../../../../src/plugin.js), [requestAction](../../../../src/plugin.js) | [metadata-search.test.js](../../../../test/metadata-search.test.js), [plugin.test.js](../../../../test/plugin.test.js) | T | not_tested |
-| F06 | Host `musicSearch` returns `{ list }` with native IDs, full titles, singers, albums, optional `durationMs`, and covers. Supports page 1 only, at most 10 results, and a bounded keyword. This action supports host matching. | [searchMetadata](../../../../src/plugin.js), [searchCandidates](../../../../src/plugin.js) | [metadata-search.test.js](../../../../test/metadata-search.test.js) | T | not_tested |
-| F07 | Local API key configuration. Missing or invalid keys fail before a request. A changed configuration invalidates old pending results and caches. | [getApiKey](../../../../src/plugin.js), [getSession](../../../../src/plugin.js), [assertCurrentSession](../../../../src/plugin.js) | [plugin.test.js](../../../../test/plugin.test.js), [quota-routing.test.js](../../../../test/quota-routing.test.js) | T | not_tested |
-| F08 | Cross-platform fallback after primary quality unavailability or upstream failure. Matches title, artist, version, and available duration, then resolves the destination ID. It needs a title and the enabled switch. | [resolveUncached](../../../../src/plugin.js), [resolveAcrossPlatforms](../../../../src/plugin.js), [findMatchingTracks](../../../../src/plugin.js), [matchScore](../../../../src/plugin.js) | [cross-platform.test.js](../../../../test/cross-platform.test.js), [upstream-fallback.test.js](../../../../test/upstream-fallback.test.js) | T | not_tested |
-| F09 | QQ public search fallback when ChKSz search fails, is cooling down, or returns no candidates. The resulting mid still goes through ChKSz playback resolution. Search and playback cooldowns stay separate. | [performDirectSearch](../../../../src/plugin.js), [searchCandidates](../../../../src/plugin.js), [SOURCE_POLICIES](../../../../src/plugin.js) | [direct-search.test.js](../../../../test/direct-search.test.js), [metadata-search.test.js](../../../../test/metadata-search.test.js) | T | not_tested |
-| F10 | Optional Jianbin fallback. Tries same-platform ID lookup before ChKSz cross-platform matching, then cross-type name search. Name matching requires an exact normalized title and artist. Validates signed URLs and caps reported quality at `hq`. Still requires a ChKSz key. | [jianbinProvider](../../../../src/plugin.js), [resolveJianbinSameType](../../../../src/plugin.js), [resolveJianbinCrossType](../../../../src/plugin.js), [jianbinResolveCandidate](../../../../src/plugin.js), [runFallbackStage](../../../../src/plugin.js) | [jianbin-fallback.test.js](../../../../test/jianbin-fallback.test.js), [fallback-coordinator.test.js](../../../../test/fallback-coordinator.test.js) | T | not_tested |
-| F11 | Smart request reuse. Coalesces identical pending operations, caches explicitly valid URLs with expiry margins, and reuses search and metadata results. Unknown-expiry URLs are not retained. | [sharePending](../../../../src/plugin.js), [requestJson](../../../../src/plugin.js), [readCache](../../../../src/plugin.js), [getSession](../../../../src/plugin.js) | [quota-routing.test.js](../../../../test/quota-routing.test.js), [direct-search.test.js](../../../../test/direct-search.test.js) | T | not_tested |
-| F12 | Playable-first setting moves NetEase master/effect tiers after lighter tiers. Default is master-first. Economy mode keeps its own order. | [selectQualityCandidates](../../../../src/plugin.js), [MASTER_TIER_LEVELS](../../../../src/plugin.js) | [plugin.test.js](../../../../test/plugin.test.js) | T | not_tested |
-| F13 | Delivery verification probes `bytes=0-3` before returning an address. A refused or unreachable address permits downgrade. Unsupported host probe options are inconclusive and allow the address. Jianbin additionally rejects text and empty bodies. | [probeDelivery](../../../../src/plugin.js), [resolveOnPlatform](../../../../src/plugin.js), [resolveJianbinCandidates](../../../../src/plugin.js) | [delivery-probe.test.js](../../../../test/delivery-probe.test.js), [jianbin-fallback.test.js](../../../../test/jianbin-fallback.test.js) | T | not_tested |
-| F14 | Economy mode tries requested and standard quality, with one candidate per ChKSz fallback platform and four ChKSz cross-platform requests. This can miss intermediate qualities or alternate versions. | [selectQualityCandidates](../../../../src/plugin.js), [findMatchingTracks](../../../../src/plugin.js), [resolveAcrossPlatforms](../../../../src/plugin.js) | [quota-routing.test.js](../../../../test/quota-routing.test.js) | T | not_tested |
-| F15 | Metadata-request switch disables extra lyric, cover, and host-search requests. Existing cached lyrics/covers and supplied covers can still be returned. | [requestAction](../../../../src/plugin.js), [searchMetadata](../../../../src/plugin.js), [getCover](../../../../src/plugin.js) | [quota-routing.test.js](../../../../test/quota-routing.test.js), [metadata-search.test.js](../../../../test/metadata-search.test.js) | T | not_tested |
-| F16 | Bounded failures. Distinguishes unavailable tracks from failed search channels, limits resolution time, preserves cancellation, and applies quota/upstream cooldowns. Account errors stop fallback. | [resolveUncached](../../../../src/plugin.js), [requestWithTimeout](../../../../src/plugin.js), [throwHttpError](../../../../src/plugin.js), [throwApiError](../../../../src/plugin.js), [noteRateLimit](../../../../src/plugin.js), [noteChannelFailure](../../../../src/plugin.js) | [upstream-resilience.test.js](../../../../test/upstream-resilience.test.js), [direct-search.test.js](../../../../test/direct-search.test.js), [plugin.test.js](../../../../test/plugin.test.js) | T | not_tested |
-| F17 | Diagnostic logs report direct resolution, destination platform/ID, served quality, and fallback failures. ChKSz keys are redacted in tested error and warning paths. | [resolveUncached](../../../../src/plugin.js), [resolveAcrossPlatforms](../../../../src/plugin.js), [redactSensitiveData](../../../../src/plugin.js) | [plugin.test.js](../../../../test/plugin.test.js), [direct-search.test.js](../../../../test/direct-search.test.js) | T | not_tested |
+| F01 | Importable source plugin. Registers `wy`, `tx`, `kg`, four actions, five qualities, and local settings. | [bindRouter](../../../../src/core/runtime-adapter.js), [createRuntimeAdapter](../../../../src/core/runtime-adapter.js) | [runtime-adapter.test.js](../../../../test/runtime-adapter.test.js), [release-seam.test.js](../../../../test/release-seam.test.js) | T | not_tested |
+| F02 | Resolve a platform track to `{ url, quality, expire? }` through `musicUrl`. Each platform keeps its own identifier. | [createRouter](../../../../src/core/router.js), [getMusicId](../../../../src/core/platforms.js), [SOURCE_POLICIES](../../../../src/providers/chksz/policies.js) | [source-routing.test.js](../../../../test/source-routing.test.js), [compatibility-matrix.test.js](../../../../test/compatibility-matrix.test.js), [plugin.test.js](../../../../test/plugin.test.js) | T | not_tested |
+| F03 | Quality selection and downgrade. Tries native alternatives, deduplicates equivalent qualities, and reports served quality when present. Only the specific quality-unavailable 404 or failed delivery permits a lower tier. | [QUALITY_FALLBACKS](../../../../src/providers/chksz/policies.js), [selectQualityCandidates](../../../../src/providers/chksz/policies.js), [resolveOnPlatform](../../../../src/providers/chksz/playback.js), [readServedQuality](../../../../src/providers/chksz/client.js) | [plugin.test.js](../../../../test/plugin.test.js), [cross-platform.test.js](../../../../test/cross-platform.test.js) | T | not_tested |
+| F04 | `musicLyric` returns original, translated, romanized, and word-level lyric fields. NetEase uses a lyric endpoint. QQ and Kugou use track details. | [createChkszProvider](../../../../src/providers/chksz/index.js), [requestAction](../../../../src/providers/chksz/metadata.js), [buildActionRequest](../../../../src/providers/chksz/policies.js) | [plugin.test.js](../../../../test/plugin.test.js), [quota-routing.test.js](../../../../test/quota-routing.test.js) | T | not_tested |
+| F05 | `musicPic` returns an HTTP(S) cover from supplied metadata, cache, or a request. NetEase uses song details without forwarding the ChKSz key. QQ and Kugou use track details. | [createChkszProvider](../../../../src/providers/chksz/index.js), [requestSongMetadata](../../../../src/providers/chksz/metadata.js), [requestAction](../../../../src/providers/chksz/metadata.js) | [metadata-search.test.js](../../../../test/metadata-search.test.js), [plugin.test.js](../../../../test/plugin.test.js) | T | not_tested |
+| F06 | Host `musicSearch` returns `{ list }` with native IDs, full titles, singers, albums, optional `durationMs`, and covers. Supports page 1 only, at most 10 results, and a bounded keyword. This action supports host matching. | [searchMetadata](../../../../src/providers/chksz/metadata.js), [searchCandidates](../../../../src/providers/chksz/search.js) | [metadata-search.test.js](../../../../test/metadata-search.test.js) | T | not_tested |
+| F07 | Local API key configuration. Missing or invalid keys skip ChKSz before a request; opted-in free providers can still resolve. A changed configuration invalidates old pending results and caches. | [readConfig](../../../../src/core/session.js), [getSession](../../../../src/core/session.js), [assertCurrentSession](../../../../src/core/session.js) | [plugin.test.js](../../../../test/plugin.test.js), [quota-routing.test.js](../../../../test/quota-routing.test.js), [l3-remediation.test.js](../../../../test/l3-remediation.test.js) | T | not_tested |
+| F08 | Cross-platform fallback after primary quality unavailability or upstream failure. Matches title, artist, version, and available duration, then resolves the destination ID. It needs a title and the enabled switch. | [createRouter](../../../../src/core/router.js), [resolveAcrossPlatforms](../../../../src/providers/chksz/search.js), [findMatchingTracks](../../../../src/providers/chksz/search.js), [matchScore](../../../../src/core/matcher.js) | [cross-platform.test.js](../../../../test/cross-platform.test.js), [upstream-fallback.test.js](../../../../test/upstream-fallback.test.js), [l3-remediation.test.js](../../../../test/l3-remediation.test.js) | T | not_tested |
+| F09 | QQ public search fallback when ChKSz search fails, is cooling down, or returns no candidates. The resulting mid still goes through ChKSz playback resolution. Search and playback cooldowns stay separate. | [performDirectSearch](../../../../src/providers/chksz/search.js), [searchCandidates](../../../../src/providers/chksz/search.js), [SOURCE_POLICIES](../../../../src/providers/chksz/policies.js) | [direct-search.test.js](../../../../test/direct-search.test.js), [metadata-search.test.js](../../../../test/metadata-search.test.js) | T | not_tested |
+| F10 | Optional Jianbin fallback. Tries same-platform ID lookup before ChKSz cross-platform matching, then cross-type name search. Name matching requires an exact normalized title and artist. Validates signed URLs and caps reported quality at `hq`. Works without a ChKSz key after explicit opt-in. | [jianbinProvider](../../../../src/providers/jianbin/index.js), [resolveJianbinSameType](../../../../src/providers/jianbin/index.js), [resolveJianbinCrossType](../../../../src/providers/jianbin/index.js), [jianbinResolveCandidate](../../../../src/providers/jianbin/index.js), [attempt](../../../../src/core/router.js) | [jianbin-fallback.test.js](../../../../test/jianbin-fallback.test.js), [fallback-coordinator.test.js](../../../../test/fallback-coordinator.test.js) | T | not_tested |
+| F11 | Smart request reuse. Coalesces identical pending operations, caches explicitly valid URLs with expiry margins, and reuses search and metadata results. Unknown-expiry URLs are not retained. | [sharePending](../../../../src/core/utils.js), [requestJson](../../../../src/providers/chksz/client.js), [readCache](../../../../src/core/utils.js), [getSession](../../../../src/core/session.js) | [quota-routing.test.js](../../../../test/quota-routing.test.js), [direct-search.test.js](../../../../test/direct-search.test.js) | T | not_tested |
+| F12 | Playable-first setting moves NetEase master/effect tiers after lighter tiers. Default is master-first. Economy mode keeps its own order. | [selectQualityCandidates](../../../../src/providers/chksz/policies.js), [MASTER_TIER_LEVELS](../../../../src/providers/chksz/policies.js) | [plugin.test.js](../../../../test/plugin.test.js) | T | not_tested |
+| F13 | Delivery verification probes `bytes=0-3` before returning an address. A refused or unreachable address permits downgrade. Unsupported host probe options are inconclusive and allow the address. Jianbin additionally rejects text and empty bodies. | [probeDelivery](../../../../src/core/probe.js), [resolveOnPlatform](../../../../src/providers/chksz/playback.js), [resolveJianbinCandidates](../../../../src/providers/jianbin/index.js) | [delivery-probe.test.js](../../../../test/delivery-probe.test.js), [jianbin-fallback.test.js](../../../../test/jianbin-fallback.test.js) | T | not_tested |
+| F14 | Economy mode tries requested and standard quality, with one candidate per ChKSz fallback platform and four ChKSz cross-platform requests. This can miss intermediate qualities or alternate versions. | [selectQualityCandidates](../../../../src/providers/chksz/policies.js), [findMatchingTracks](../../../../src/providers/chksz/search.js), [resolveAcrossPlatforms](../../../../src/providers/chksz/search.js) | [quota-routing.test.js](../../../../test/quota-routing.test.js) | T | not_tested |
+| F15 | Metadata-request switch disables extra lyric, cover, and host-search requests. Existing cached lyrics/covers and supplied covers can still be returned. | [requestAction](../../../../src/providers/chksz/metadata.js), [searchMetadata](../../../../src/providers/chksz/metadata.js), [createChkszProvider](../../../../src/providers/chksz/index.js) | [quota-routing.test.js](../../../../test/quota-routing.test.js), [metadata-search.test.js](../../../../test/metadata-search.test.js) | T | not_tested |
+| F16 | Bounded failures. Distinguishes unavailable tracks from failed search channels, limits resolution time, preserves cancellation, and applies quota/upstream cooldowns. Account errors cool only ChKSz; eligible free providers continue. | [createRouter](../../../../src/core/router.js), [requestWithTimeout](../../../../src/core/http.js), [throwHttpError](../../../../src/providers/chksz/client.js), [throwApiError](../../../../src/providers/chksz/client.js), [createCircuitBreaker](../../../../src/core/circuit-breaker.js), [createCircuitBreaker](../../../../src/core/circuit-breaker.js) | [upstream-resilience.test.js](../../../../test/upstream-resilience.test.js), [direct-search.test.js](../../../../test/direct-search.test.js), [plugin.test.js](../../../../test/plugin.test.js), [l3-remediation.test.js](../../../../test/l3-remediation.test.js) | T | not_tested |
+| F17 | Diagnostic logs report direct resolution, destination platform/ID, served quality, and fallback failures. ChKSz keys are redacted in tested error and warning paths. | [createRouter](../../../../src/core/router.js), [resolveAcrossPlatforms](../../../../src/providers/chksz/search.js), [redactSensitiveData](../../../../src/core/utils.js) | [plugin.test.js](../../../../test/plugin.test.js), [direct-search.test.js](../../../../test/direct-search.test.js) | T | not_tested |
 
 ## Platform routing and settings
 
-The [SOURCE_POLICIES](../../../../src/plugin.js) entries own these routes. Platform labels in SPlayer MCP can differ from plugin source keys.
+The [SOURCE_POLICIES](../../../../src/providers/chksz/policies.js) entries own these routes. Platform labels in SPlayer MCP can differ from plugin source keys.
 
 | Plugin source | Playback ID parameter | Playback endpoint | ChKSz cross-platform order |
 | --- | --- | --- | --- |
@@ -42,13 +42,15 @@ The [SOURCE_POLICIES](../../../../src/plugin.js) entries own these routes. Platf
 
 All three sources advertise `lq`, `sq`, `hq`, `lossless`, and `hi-res`. `hq` and `sq` share a native tier. Native top-tier names differ by platform. A returned quality describes resolution and does not prove the file's codec or audible output.
 
-The [runtimeAdapter](../../../../src/plugin.js) registration and [getSession](../../../../src/plugin.js) configuration reads define these nine settings. Empty key means unconfigured. Defaults are plugin declarations, not the user's installed settings.
+The [bindRouter](../../../../src/core/runtime-adapter.js) registration and [getSession](../../../../src/core/session.js) configuration reads define these eleven settings. Empty key means unconfigured. Defaults are plugin declarations, not the user's installed settings.
 
 | Setting key | Default | Feature |
 | --- | --- | --- |
 | apiKey | empty | F07 |
 | crossPlatformFallback | true | F08 |
-| jianbinFallback | false | F10 |
+| thirdPartyFallback | false | F10 |
+| fallbackChannelOrder | empty | F10 |
+| disabledChannels | empty | F10 |
 | directSearchFallback | true | F09 |
 | smartCache | true | F11 |
 | playableFirst | false | F12 |
@@ -58,13 +60,13 @@ The [runtimeAdapter](../../../../src/plugin.js) registration and [getSession](..
 
 ## Safe offline commands
 
-Run from the repository root with Node.js 20 or newer and npm. [package.json](../../../../package.json) defines these commands. The existing build script copies the source over the distribution artifact. Use the read-only parity and artifact checks for this documentation task.
+Run from the repository root with Node.js 20 or newer and npm. [package.json](../../../../package.json) defines these commands. The build script bundles ESM modules with esbuild into one neutral ES2022 IIFE. The parity check rebundles in memory; the artifact check reads the tracked distribution. Run `npm ci` before these commands.
 
 | ID | Command | Evidence boundary |
 | --- | --- | --- |
 | T | `npm test` | Existing unit, static, and synthetic VM checks. [plugin-host.js](../../../../test/plugin-host.js) intercepts requests. Release tests also use temporary local files and child Node processes. |
-| S | `npm run check` | Syntax of the source containing [resolveUrl](../../../../src/plugin.js) and [dist/chksz.splayer-source.js](../../../../dist/chksz.splayer-source.js). |
-| D | `npm run check:dist` | [check-dist.mjs](../../../../scripts/check-dist.mjs) compares source and tracked artifact bytes without rebuilding. |
+| S | `npm run check` | Syntax of all source modules, including [createRouter](../../../../src/core/router.js), and [dist/chksz.splayer-source.js](../../../../dist/chksz.splayer-source.js). |
+| D | `npm run check:dist` | [check-dist.mjs](../../../../scripts/check-dist.mjs) compares in-memory rebundled bytes with the tracked artifact without writing it. |
 | A | `npm run check:artifact` | [check-artifact.mjs](../../../../scripts/check-artifact.mjs) loads the tracked artifact in the synthetic VM host and verifies a fake URL request. |
 
 ### Reference check
@@ -86,14 +88,15 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, relative, resolve, sep } from "node:path";
 import { loadPlugin } from "./test/plugin-host.js";
+import { SOURCE_POLICIES as sourcePolicies } from "./src/providers/chksz/policies.js";
 
 const root = process.cwd();
 const skill = resolve(root, ".agents/skills/splayer-mcp-debug");
 const mapPath = resolve(skill, "references/feature-map.md");
-const map = readFileSync(mapPath, "utf8");
+const map = readFileSync(mapPath, "utf8").replaceAll("\r\n", "\n");
 const prose = (text) => text.replace(/```[^\n]*\n[\s\S]*?```/g, "");
 const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-const source = readFileSync(resolve(root, "src/plugin.js"), "utf8");
+
 const symbols = new Set();
 const tests = new Set();
 let links = 0;
@@ -103,8 +106,9 @@ function checkLink(file, label, target) {
 	const within = relative(root, path);
 	assert.ok(!within.startsWith(`..${sep}`) && within !== "..", target);
 	assert.ok(statSync(path).isFile(), target);
-	if (within.replaceAll(sep, "/") === "src/plugin.js") {
-		assert.match(source, new RegExp(`\\bconst\\s+${escape(label)}\\s*=`), label);
+	if (within.replaceAll(sep, "/").startsWith("src/") && within.endsWith(".js")) {
+		const source = readFileSync(path, "utf8");
+		assert.match(source, new RegExp(`\\b(?:const|function)\\s+${escape(label)}\\b`), label);
 		symbols.add(label);
 	}
 	if (/\.test\.js$/.test(path)) {
@@ -132,7 +136,7 @@ const features = prose(map).split("\n").filter((line) => /^\| F\d+ \|/.test(line
 assert.equal(features.length, 17);
 assert.equal(new Set(features.map((line) => line.split("|")[1].trim())).size, 17);
 for (const line of features) {
-	assert.ok(line.includes("../../../../src/plugin.js"), line);
+	assert.match(line, /\.\.\/\.\.\/\.\.\/\.\.\/src\/[\w/-]+\.js/, line);
 	assert.ok(line.includes(".test.js)"), line);
 	assert.ok(line.endsWith("| T | not_tested |"), line);
 }
@@ -140,7 +144,7 @@ for (const line of features) {
 const scripts = JSON.parse(readFileSync(resolve(root, "package.json"), "utf8")).scripts;
 const safe = new Map([
 	["npm test", "node --test"],
-	["npm run check", "node --check src/plugin.js && node --check dist/chksz.splayer-source.js"],
+	["npm run check", "node --check dist/chksz.splayer-source.js && node scripts/check-src.mjs"],
 	["npm run check:dist", "node scripts/check-dist.mjs"],
 	["npm run check:artifact", "node scripts/check-artifact.mjs"],
 ]);
@@ -154,7 +158,7 @@ const commands = [...prose(map).matchAll(/^\| [TSDA] \| `([^`]+)` \|/gm)]
 assert.deepEqual(commands, [...safe.keys()]);
 commands.forEach(checkCommand);
 
-const { registration, handlers, sourcePolicies } = loadPlugin();
+const { registration, handlers } = loadPlugin();
 assert.deepEqual(Object.keys(registration.sources), ["wy", "tx", "kg"]);
 for (const entry of Object.values(registration.sources)) {
 	assert.deepEqual([...entry.actions], ["musicUrl", "musicLyric", "musicPic", "musicSearch"]);
@@ -172,18 +176,26 @@ for (const [, key, id, endpoint, order] of routes) {
 }
 const defaults = [...prose(map).matchAll(/^\| (\w+) \| (empty|true|false) \| F\d+ \|/gm)]
 	.map(([, key, value]) => [key, value === "empty" ? "" : value === "true"]);
-assert.equal(defaults.length, 9);
+assert.equal(defaults.length, 11);
 assert.deepEqual(Array.from(registration.settings, ({ key, default: value }) => [key, value]), defaults);
 assert.match(readFileSync(resolve(skill, "SKILL.md"), "utf8"),
 	/^---\r?\nname: splayer-mcp-debug\r?\ndescription: .+\r?\n---/);
 
 assert.throws(() => checkLink(mapPath, "missing", "../../../../__missing_sa02__.md"));
-assert.throws(() => checkLink(mapPath, "__missing_sa02_symbol__", "../../../../src/plugin.js"));
+assert.throws(() => checkLink(mapPath, "__missing_sa02_symbol__", "../../../../src/core/runtime-adapter.js"));
 assert.throws(() => checkCommand("npm run __missing_sa02__"));
-console.log(`Verified ${features.length} features, ${links} links, ${symbols.size} source symbols, ${tests.size} test files, ${commands.length} npm commands, 3 sources, 4 actions, 5 qualities, 9 settings.`);
+console.log(`Verified ${features.length} features, ${links} links, ${symbols.size} source symbols, ${tests.size} test files, ${commands.length} npm commands, 3 sources, 4 actions, 5 qualities, 11 settings.`);
 console.log("Negative controls: missing path, missing symbol, and unknown command rejected.");
 console.log("Live SPlayer and online platforms: not_tested.");
 ```
+
+## Provider lifecycle and migration
+
+The [provider guide](../../../../docs/providers.md) describes registry-only channel additions and removals, private state, budgets and service breakers. Resolution slots remain same/primary, same/thirdParty, cross/primary, cross/thirdParty; configured order stays within each slot. A disabled channel sends zero requests for resolution, metadata or bootstrap. Free-provider traffic requires `thirdPartyFallback`; the separate existing QQ public-search setting remains a primary-provider capability.
+
+Before registration inserts setting defaults, the session captures new and legacy consent. Legacy-only `jianbinFallback: true` migrates on the verified SPlayer 1.2.1 keyed notification contract after successful listener attachment. The hook updates cache before notifying, and an explicit false update revokes migration even if the cached default was false. Explicit startup false wins; reload and configuration changes preserve opt-out. Missing, failing or unverified hooks require manual new opt-in and do not block startup. Function presence alone is insufficient.
+
+These host functions were inspected and reproduced read-only with synthetic settings; the built artifact was not installed by that reproduction. All playback and live routing verdicts remain `not_tested`. Unit coverage: [session.test.js](../../../../test/unit/session.test.js), [circuit-breaker.test.js](../../../../test/unit/circuit-breaker.test.js), [router.test.js](../../../../test/unit/router.test.js), [chksz-concurrency.test.js](../../../../test/unit/chksz-concurrency.test.js), [chksz-recovery.test.js](../../../../test/unit/chksz-recovery.test.js), [pipeline-isolation.test.js](../../../../test/unit/pipeline-isolation.test.js), [provider-routing.test.js](../../../../test/provider-routing.test.js). Breakers use 2m, 10m, 30m, up to 2h backoff, bounded Retry-After, one half-open ticket, and optional safe storage persistence. Account/session fingerprints prevent cooldown transfer to a new key.
 
 ## Real SPlayer acceptance
 

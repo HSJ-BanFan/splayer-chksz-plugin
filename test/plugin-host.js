@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 export const pluginSource = await readFile(
-  resolve(projectRoot, "src", "plugin.js"),
+  resolve(projectRoot, "dist", "chksz.splayer-source.js"),
   "utf8",
 );
 
@@ -19,6 +19,11 @@ export const loadPlugin = ({
   now = () => Date.now(),
   timers = { setTimeout, clearTimeout },
   sourceText = pluginSource,
+  storage,
+  injectDefaults = true,
+  settingNotifications = true,
+  appVersion = "1.2.1",
+  apiLevel = 5,
 } = {}) => {
   const registration = {};
   const handlers = {};
@@ -29,10 +34,13 @@ export const loadPlugin = ({
   const hostRequests = [];
   const logs = [];
   const settings = { apiKey, ...settingOverrides };
+  const settingHandlers = new Map();
 
   const splayer = {
+    appVersion, apiLevel,
     register(args) {
       Object.assign(registration, args);
+      if (injectDefaults) for (const item of args.settings ?? []) if (!(item.key in settings)) settings[item.key] = item.default;
     },
     on(action, handler) {
       handlers[action] = handler;
@@ -87,6 +95,8 @@ export const loadPlugin = ({
       ]),
     ),
   };
+  if (storage) splayer.storage = storage;
+  if (settingNotifications) splayer.onSettingChange = (key, handler) => { settingHandlers.set(key, handler); };
 
   const context = {
     splayer,
@@ -98,11 +108,7 @@ export const loadPlugin = ({
     Date: class extends Date { static now() { return now(); } },
   };
   vm.runInNewContext(
-    `${sourceText}
-;globalThis.__createRuntimeAdapter = typeof createRuntimeAdapter === "undefined" ? undefined : createRuntimeAdapter;
-;globalThis.__resolutionCore = typeof resolutionCore === "undefined" ? undefined : resolutionCore;
-;globalThis.__sourcePolicies = typeof SOURCE_POLICIES === "undefined" ? undefined : SOURCE_POLICIES;
-;globalThis.__fallbackProviders = typeof fallbackProviders === "undefined" ? undefined : fallbackProviders;`,
+    sourceText,
     context,
   );
 
@@ -115,10 +121,7 @@ export const loadPlugin = ({
     jianbinRequests,
     hostRequests,
     logs,
-    setSetting(key, value) { settings[key] = value; },
-    resolutionCore: context.__resolutionCore,
-    sourcePolicies: context.__sourcePolicies,
-    createRuntimeAdapter: context.__createRuntimeAdapter,
-    fallbackProviders: context.__fallbackProviders,
+    runtime: splayer,
+    setSetting(key, value) { settings[key] = value; settingHandlers.get(key)?.(value); },
   };
 };
