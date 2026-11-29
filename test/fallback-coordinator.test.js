@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { loadPlugin } from "./plugin-host.js";
+import { loadModulePlugin } from "./module-host.js";
 
 const UNAVAILABLE = {
   status: 404,
@@ -25,8 +26,8 @@ const landing = (cookie) => ({
 const searchResult = (items) => ({ status: 200, body: { code: 200, data: items } });
 
 const loadFallbackHost = (overrides = {}) =>
-  loadPlugin({
-    settings: { jianbinFallback: false },
+  loadModulePlugin({
+    settings: { thirdPartyFallback: true, disabledChannels: "jianbin" },
     directSearchResponse: LITE_EMPTY,
     response: (url) => (url.pathname === "/api/163_music" ? UNAVAILABLE : EMPTY_SEARCH),
     ...overrides,
@@ -44,17 +45,19 @@ const createFakeProvider = ({
   const provider = {
     id,
     name,
+    tier: "thirdParty",
+    supportedSources: ["wy", "tx", "kg"],
     stages: ["same", "cross"],
-    enabled,
+    checkAvailability: (state, task) => ({ ok: enabled(state, task) }),
     createState: () => ({}),
-    classify,
-    noteFailure,
+    classifyError: classify,
+    onServiceError: noteFailure,
     calls: [],
-    async attempt(task, ctx) {
+    capabilities: { async resolveUrl(task, ctx) {
       provider.calls.push({ task, ctx });
       sequence.push(`${id}:${task.stage}`);
       return behavior(task, ctx);
-    },
+    } },
   };
   return provider;
 };
@@ -70,7 +73,7 @@ test("runs enabled providers in registration order for the same and cross stages
   const sequence = [];
   const first = createFakeProvider({ id: "fake-1", sequence });
   const second = createFakeProvider({ id: "fake-2", sequence });
-  host.fallbackProviders.push(first, second);
+  host.providers.push(first, second);
 
   await assert.rejects(host.handlers.musicUrl(song()), { code: "CHKSZ_TRACK_UNAVAILABLE" });
 
@@ -82,39 +85,39 @@ test("runs enabled providers in registration order for the same and cross stages
   ]);
   assert.deepEqual(plain(first.calls[0].task), {
     stage: "same",
+    quality: "hq", capability: "resolveUrl",
     source: "wy",
     id: "186109",
     track: { name: "晴天", singer: "周杰伦", interval: "04:29" },
   });
   assert.deepEqual(plain(first.calls[1].task), {
     stage: "cross",
+    quality: "hq", capability: "resolveUrl",
     source: "wy",
     id: "",
     track: { name: "晴天", singer: "周杰伦", interval: "04:29" },
   });
   const context = first.calls[0].ctx;
-  for (const key of ["state", "deadline", "stageDeadline", "budget", "attempted"]) {
+  for (const key of ["state", "deadline", "globalBudget", "attempts", "private", "request"]) {
     assert.ok(key in context, `ctx 缺少 ${key}`);
   }
-  assert.equal(context.deadline, context.stageDeadline);
-  assert.ok(context.budget.remaining > 0);
-  assert.equal(context.state.config.jianbinFallback, false);
-  assert.equal(context.attempted, false, "provider 自己决定何时标记 attempted");
+  assert.equal(context.deadline, context.globalBudget.deadline);
+  assert.ok(context.globalBudget.remaining > 0);
+  assert.equal(context.state.config.thirdPartyFallback, true);
+  assert.ok(!("forbiddenRetried" in context));
   assert.equal(second.calls[0].ctx, context, "两个阶段共享同一个 ctx");
 });
 
-test("skips a disabled provider without marking the context as attempted", async () => {
+test("records a disabled provider as skipped without invoking its capability", async () => {
   const host = loadFallbackHost();
   const disabled = createFakeProvider({ id: "off", enabled: () => false });
   const active = createFakeProvider({ id: "on" });
-  host.fallbackProviders.push(disabled, active);
+  host.providers.push(disabled, active);
 
   await assert.rejects(host.handlers.musicUrl(song()), (error) => {
     assert.equal(error.code, "CHKSZ_TRACK_UNAVAILABLE");
-    assert.ok(
-      !error.message.includes("（煎饼免费源已尝试，未返回可播放地址）"),
-      "没有 provider 真正尝试过时不应追加兜底注记",
-    );
+    assert.deepEqual(error.attempts.filter((a) => a.providerId === "off").map((a) => a.status), ["skipped", "skipped"]);
+    assert.deepEqual(error.attempts.filter((a) => a.providerId === "on").map((a) => a.status), ["miss", "miss"]);
     return true;
   });
 
@@ -131,7 +134,7 @@ test("adopts the first provider result and stops the stage", async () => {
   };
   const winner = createFakeProvider({ id: "winner", behavior: () => resolved });
   const later = createFakeProvider({ id: "later" });
-  host.fallbackProviders.push(winner, later);
+  host.providers.push(winner, later);
 
   const result = await host.handlers.musicUrl(song());
 
@@ -153,11 +156,11 @@ test("records a service failure on the provider and keeps going", async () => {
     noteFailure: (state, error) => failures.push({ state, error }),
   });
   const later = createFakeProvider({ id: "later" });
-  host.fallbackProviders.push(broken, later);
+  host.providers.push(broken, later);
 
   await assert.rejects(host.handlers.musicUrl(song()), { code: "CHKSZ_TRACK_UNAVAILABLE" });
 
-  assert.deepEqual(failures.map(({ error }) => error.code), ["FAKE_SERVICE_DOWN", "FAKE_SERVICE_DOWN"]);
+  assert.deepEqual(failures.map(({ error }) => error.code), ["FAKE_SERVICE_DOWN"]);
   assert.ok(warned(host, "测试源免费源兜底失败：上游 500"));
   assert.deepEqual(later.calls.map(({ task }) => task.stage), ["same", "cross"]);
 });
@@ -174,7 +177,7 @@ test("warns about a candidate failure without recording a cooldown", async () =>
     noteFailure: (state, error) => failures.push({ state, error }),
   });
   const later = createFakeProvider({ id: "later" });
-  host.fallbackProviders.push(broken, later);
+  host.providers.push(broken, later);
 
   await assert.rejects(host.handlers.musicUrl(song()), { code: "CHKSZ_TRACK_UNAVAILABLE" });
 
@@ -193,7 +196,7 @@ test("rethrows a terminal provider error unchanged", async () => {
     },
     classify: () => "terminal",
   });
-  host.fallbackProviders.push(provider);
+  host.providers.push(provider);
 
   await assert.rejects(host.handlers.musicUrl(song()), (error) => error === terminal);
   assert.equal(provider.calls.length, 1);
@@ -208,7 +211,7 @@ test("fails loud when a provider returns an unknown classification", async () =>
     },
     classify: () => "banana",
   });
-  host.fallbackProviders.push(broken);
+  host.providers.push(broken);
 
   await assert.rejects(
     host.handlers.musicUrl(song()),
@@ -235,7 +238,7 @@ test("continues into an enabled provider after the ChKSz request budget is exhau
   const provider = createFakeProvider({
     behavior: (task) => task.stage === "cross" ? resolved : null,
   });
-  host.fallbackProviders.push(provider);
+  host.providers.push(provider);
 
   const result = await host.handlers.musicUrl(song({}, { quality: "lq" }));
 
@@ -248,7 +251,7 @@ test("continues into an enabled provider after the ChKSz request budget is exhau
 test("keeps the built-in provider working next to an injected one", async () => {
   const t = 1_900_000_000;
   const playbackUrl = `https://www.jbsou.cn/api.php?get=url&type=wy&id=186109&sign=s1gn&t=${t}`;
-  const host = loadPlugin({
+  const host = loadModulePlugin({
     settings: { jianbinFallback: true },
     response: UNAVAILABLE,
     jianbinResponse: (url, options) =>
@@ -261,15 +264,15 @@ test("keeps the built-in provider working next to an injected one", async () => 
         }])
         : landing("cookie-1"),
   });
-  assert.deepEqual([...host.fallbackProviders].map(({ id }) => id), ["jianbin"]);
+  assert.deepEqual([...host.providers].map(({ id }) => id), ["chksz", "jianbin"]);
 
   const injected = createFakeProvider({ id: "injected" });
-  host.fallbackProviders.unshift(injected);
+  host.providers.unshift(injected);
   const resolved = await host.handlers.musicUrl(song());
 
   assert.equal(resolved.url, playbackUrl);
   assert.deepEqual(injected.calls.map(({ task }) => task.stage), ["same"]);
 
-  host.fallbackProviders.shift();
-  assert.deepEqual([...host.fallbackProviders].map(({ id }) => id), ["jianbin"]);
+  host.providers.shift();
+  assert.deepEqual([...host.providers].map(({ id }) => id), ["chksz", "jianbin"]);
 });

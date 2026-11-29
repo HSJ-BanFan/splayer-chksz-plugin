@@ -41,7 +41,7 @@ test("a 429 opens a rate-limit cooldown that fails fast without new requests", a
   );
   assert.equal(host.requests.length, 1, "冷却期内不允许再发请求");
 
-  time += 31_000;
+  time += 121_000;
   await assert.rejects(host.handlers.musicUrl(song({ id: "another" })));
   assert.equal(host.requests.length, 2, "冷却结束后恢复请求");
 });

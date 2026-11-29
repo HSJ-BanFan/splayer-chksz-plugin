@@ -12,112 +12,1063 @@
  * @changelog   模块化渠道管线；第三方免费兜底需手动开启，支持无 Key 解析、渠道排序与禁用、服务熔断恢复
  */
 (() => {
-  // src/plugin.js
-  var API_BASE_URL = "https://api.chksz.com";
-  var API_KEY_SETTING = "apiKey";
-  var REQUEST_TIMEOUT = 2e4;
-  var CROSS_PLATFORM_SETTING = "crossPlatformFallback";
+  // src/core/errors.js
+  var pluginError = (code, message, extra = {}) => Object.assign(new Error(message), { code, ...extra });
+  var isHostCancellationError = (error) => ["PLUGIN_CANCELLED", "PLUGIN_ABORTED", "ABORT_ERR", "ERR_ABORTED"].includes(
+    String(error?.code)
+  ) || error?.name === "AbortError";
+  var isResolutionTimeoutError = (error) => error?.code === "CHKSZ_RESOLUTION_TIMEOUT";
+  var isConfigChangedError = (error) => error?.code === "CHKSZ_CONFIG_CHANGED";
+  var isTerminalError = (error) => isHostCancellationError(error) || isResolutionTimeoutError(error) || isConfigChangedError(error);
+  var isRequestTimeoutError = (error) => error?.code === "CHKSZ_REQUEST_TIMEOUT";
+  var isHostRequestTimeoutError = (error) => [
+    "PLUGIN_REQUEST_TIMEOUT",
+    "REQUEST_TIMEOUT",
+    "ETIMEDOUT",
+    "ESOCKETTIMEDOUT"
+  ].includes(String(error?.code)) || error?.name === "TimeoutError";
+
+  // src/core/circuit-breaker.js
+  var BACKOFF = [12e4, 6e5, 18e5, 72e5];
+  var MAX_BACKOFF = BACKOFF.at(-1);
+  var fingerprint = (scope) => [17, 31, 71, 127].map((seed) => {
+    let hash = seed;
+    for (const char of scope)
+      hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
+    return (hash >>> 0).toString(16).padStart(8, "0");
+  }).join("");
+  function createPersistence(storage) {
+    const supported = typeof storage?.get === "function" && typeof storage?.set === "function";
+    const queues = /* @__PURE__ */ new Map();
+    return {
+      load(key) {
+        return supported ? Promise.resolve().then(() => storage.get(key)).catch(() => void 0) : Promise.resolve();
+      },
+      save(key, snapshot, valid) {
+        if (!supported) return;
+        const previous = queues.get(key) ?? Promise.resolve();
+        const pending = previous.catch(() => {
+        }).then(() => valid() ? storage.set(key, snapshot) : void 0).catch(() => {
+        });
+        queues.set(key, pending);
+        pending.then(() => {
+          if (queues.get(key) === pending) queues.delete(key);
+        });
+      }
+    };
+  }
+  function createCircuitBreaker({
+    clock = Date.now,
+    persistence = createPersistence(),
+    scope = ""
+  } = {}) {
+    const scopeId = fingerprint(scope);
+    const entries = /* @__PURE__ */ new Map();
+    let active = true;
+    const snapshotOf = (entry) => ({
+      scope: scopeId,
+      failures: entry.failures,
+      openUntil: entry.openUntil
+    });
+    function entryFor(id) {
+      if (!entries.has(id)) {
+        const entry = {
+          failures: 0,
+          openUntil: 0,
+          epoch: 0,
+          revision: 0,
+          halfProbe: null,
+          scheduled: false
+        };
+        entries.set(id, entry);
+        persistence.load(`breaker:v1:${id}`).then((saved) => {
+          if (!active || entry.revision || saved?.scope !== scopeId) return;
+          if (!Number.isInteger(saved.failures) || saved.failures < 1 || saved.failures > BACKOFF.length || !Number.isFinite(saved.openUntil) || saved.openUntil < 0 || saved.openUntil > clock() + MAX_BACKOFF)
+            return;
+          entry.failures = saved.failures;
+          entry.openUntil = saved.openUntil;
+        }).catch(() => {
+        });
+      }
+      return entries.get(id);
+    }
+    function persist(id, entry) {
+      if (entry.scheduled || !active) return;
+      entry.scheduled = true;
+      Promise.resolve().then(() => {
+        entry.scheduled = false;
+        if (!active) return;
+        const revision = entry.revision;
+        persistence.save(
+          `breaker:v1:${id}`,
+          snapshotOf(entry),
+          () => active && entry.revision === revision
+        );
+      }).catch(() => {
+      });
+    }
+    function acquire(id) {
+      if (!active) return null;
+      const entry = entryFor(id);
+      if (entry.openUntil > clock() || entry.halfProbe) return null;
+      entry.revision++;
+      const token = {
+        id,
+        epoch: entry.epoch,
+        halfOpen: entry.failures > 0,
+        settled: false
+      };
+      if (token.halfOpen) entry.halfProbe = token;
+      return token;
+    }
+    function complete(token, outcome, retryAfterSeconds = 0) {
+      if (!token || token.settled || !active) return;
+      token.settled = true;
+      const entry = entryFor(token.id);
+      if (entry.halfProbe === token) entry.halfProbe = null;
+      if (entry.epoch !== token.epoch) {
+        if (outcome === "service" && entry.failures > 0 && Number.isFinite(retryAfterSeconds)) {
+          const until = clock() + Math.min(MAX_BACKOFF, Math.max(0, retryAfterSeconds * 1e3));
+          if (until > entry.openUntil) {
+            entry.openUntil = until;
+            entry.revision++;
+            persist(token.id, entry);
+          }
+        }
+        return;
+      }
+      entry.revision++;
+      if (outcome === "service") {
+        entry.failures = Math.min(entry.failures + 1, BACKOFF.length);
+        const retry = Number.isFinite(retryAfterSeconds) ? Math.max(0, retryAfterSeconds * 1e3) : 0;
+        entry.openUntil = clock() + Math.min(MAX_BACKOFF, Math.max(BACKOFF[entry.failures - 1], retry));
+        entry.epoch++;
+        persist(token.id, entry);
+      } else if (outcome === "success") {
+        if (entry.failures > 0) entry.epoch++;
+        entry.failures = 0;
+        entry.openUntil = 0;
+        persist(token.id, entry);
+      }
+    }
+    return {
+      acquire,
+      complete,
+      inspect(id) {
+        const e = entryFor(id);
+        return {
+          failures: e.failures,
+          openUntil: e.openUntil,
+          state: e.halfProbe ? "half-open" : e.failures ? "open" : "closed"
+        };
+      },
+      snapshot(id) {
+        return snapshotOf(entryFor(id));
+      },
+      dispose() {
+        active = false;
+      }
+    };
+  }
+
+  // src/core/session.js
+  var empty = (value) => value === void 0 || value === null || value === "";
+  var parseChannelIds = (value) => [
+    ...new Set(
+      String(value ?? "").split(/[,\n]/).map((id) => id.trim()).filter(Boolean)
+    )
+  ];
+  function createSessions(runtime, providers2, { clock = Date.now } = {}) {
+    let session;
+    const invalidate = () => {
+      session?.breaker.dispose();
+      session = void 0;
+    };
+    const savedConsent = runtime.getSetting("thirdPartyFallback");
+    const savedLegacyConsent = runtime.getSetting("jianbinFallback");
+    let migrationActive = empty(savedConsent) && savedLegacyConsent === true;
+    let canObserveConsent = runtime.appVersion === "1.2.1" && runtime.apiLevel >= 5 && typeof runtime.onSettingChange === "function";
+    if (canObserveConsent) {
+      try {
+        const attached = runtime.onSettingChange("thirdPartyFallback", () => {
+          migrationActive = false;
+          invalidate();
+        });
+        if (attached !== void 0) canObserveConsent = false;
+      } catch {
+        canObserveConsent = false;
+      }
+    }
+    if (canObserveConsent)
+      for (const key of [
+        "apiKey",
+        "crossPlatformFallback",
+        "directSearchFallback",
+        "smartCache",
+        "playableFirst",
+        "verifyDelivery",
+        "economyMode",
+        "metadataFallback",
+        "fallbackChannelOrder",
+        "disabledChannels"
+      ]) {
+        try {
+          runtime.onSettingChange(key, invalidate);
+        } catch {
+        }
+      }
+    if (migrationActive && !canObserveConsent)
+      runtime.log?.warn?.(
+        "\u65E7\u7B2C\u4E09\u65B9\u515C\u5E95\u8BBE\u7F6E\u65E0\u6CD5\u5B89\u5168\u8FC1\u79FB\uFF1B\u8BF7\u624B\u52A8\u5F00\u542F thirdPartyFallback\u3002"
+      );
+    const persistence = createPersistence(runtime.storage);
+    const flag = (key, fallback) => empty(runtime.getSetting(key)) ? fallback : runtime.getSetting(key) === true;
+    function readConfig() {
+      const current = runtime.getSetting("thirdPartyFallback");
+      const consent = canObserveConsent && migrationActive && (empty(current) || current === false) ? true : current;
+      return {
+        apiKey: String(runtime.getSetting("apiKey") ?? "").trim(),
+        thirdPartyFallback: consent === true,
+        crossPlatformFallback: flag("crossPlatformFallback", true),
+        directSearchFallback: flag("directSearchFallback", true),
+        smartCache: flag("smartCache", true),
+        playableFirst: flag("playableFirst", false),
+        verifyDelivery: flag("verifyDelivery", true),
+        economyMode: flag("economyMode", false),
+        metadataFallback: flag("metadataFallback", true),
+        fallbackChannelOrder: parseChannelIds(
+          runtime.getSetting("fallbackChannelOrder")
+        ),
+        disabledChannels: parseChannelIds(runtime.getSetting("disabledChannels"))
+      };
+    }
+    function getSession() {
+      const config = readConfig();
+      const signature = JSON.stringify(config);
+      if (session?.signature !== signature) {
+        session?.breaker.dispose();
+        session = {
+          config,
+          apiKey: config.apiKey,
+          signature,
+          pending: /* @__PURE__ */ new Map(),
+          probes: /* @__PURE__ */ new Map(),
+          providers: Object.fromEntries(
+            providers2.map((provider) => [provider.id, provider.createState()])
+          ),
+          breaker: createCircuitBreaker({ clock, persistence, scope: signature })
+        };
+      }
+      return session;
+    }
+    const assertCurrentSession = (state) => {
+      if (state !== getSession())
+        throw pluginError("CHKSZ_CONFIG_CHANGED", "\u914D\u7F6E\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u64AD\u653E\u3002");
+    };
+    return { getSession, assertCurrentSession };
+  }
+
+  // src/core/utils.js
+  var isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+  var redactionRules = [];
+  var registerRedactionRules = (rules = []) => redactionRules.push(...rules);
+  var createRedactor = (rules = []) => (value) => {
+    let text = String(value ?? "").replace(
+      /([?&](?:api[_-]?key|token|vkey|sign|cookie|guid)=)[^&\s]+/gi,
+      "$1[REDACTED]"
+    );
+    for (const { pattern, replacement = "[REDACTED]" } of [
+      ...redactionRules,
+      ...rules
+    ])
+      text = text.replace(pattern, replacement);
+    return text;
+  };
+  var redactSensitiveData = (value) => createRedactor()(value);
+  var parseRetryAfterSeconds = (value) => {
+    const text = String(value ?? "").trim();
+    const seconds = /^\d+(?:\.\d+)?$/.test(text) ? Number(text) : /^[A-Za-z]{3,},? .+GMT$/.test(text) ? (Date.parse(text) - Date.now()) / 1e3 : 0;
+    return Number.isFinite(seconds) && seconds > 0 ? Math.min(seconds, 7200) : 0;
+  };
+  var textOrEmpty = (value) => typeof value === "string" ? value.trim() : "";
+  var getHeader = (headers, name) => {
+    if (!isRecord(headers)) return "";
+    const wanted = name.toLowerCase();
+    for (const [key, value] of Object.entries(headers)) {
+      if (key.toLowerCase() === wanted && typeof value === "string") return value;
+    }
+    return "";
+  };
+  var parseLooseJson = (body) => {
+    if (isRecord(body)) return body;
+    if (typeof body !== "string") return void 0;
+    const text = body.trim().replace(/^[\w$.]+\s*\(/, "").replace(/\)\s*;?\s*$/, "");
+    try {
+      const parsed = JSON.parse(text);
+      return isRecord(parsed) ? parsed : void 0;
+    } catch {
+      return void 0;
+    }
+  };
+  var readCache = (map, key) => {
+    const entry = map.get(key);
+    if (!entry) return void 0;
+    if (entry.until <= Date.now()) {
+      map.delete(key);
+      return void 0;
+    }
+    return entry.value;
+  };
+  var writeCache = (map, key, value, until) => {
+    if (until <= Date.now()) return;
+    map.delete(key);
+    while (map.size >= CACHE_LIMIT) map.delete(map.keys().next().value);
+    map.set(key, { value, until });
+  };
+  var remainingSeconds = (until) => Math.max(0, Math.ceil((Number(until) - Date.now()) / 1e3));
+  var CACHE_LIMIT = 128;
+  var CACHE_TTL = 5 * 6e4;
+  var UNAVAILABLE_TTL = 6e4;
+  var URL_EXPIRY_MARGIN = 3e4;
+  var sharePending = async (state, map, key, operation) => {
+    if (!state.config.smartCache) return operation();
+    const existing = map.get(key);
+    if (existing) return existing;
+    if (map.size >= CACHE_LIMIT) return operation();
+    const pending = Promise.resolve().then(operation);
+    map.set(key, pending);
+    try {
+      return await pending;
+    } finally {
+      if (map.get(key) === pending) map.delete(key);
+    }
+  };
+  var textFromValue = (value) => {
+    if (typeof value === "string") return value;
+    if (!isRecord(value)) return "";
+    for (const key of ["lyric", "text", "content"]) {
+      if (typeof value[key] === "string") return value[key];
+    }
+    return "";
+  };
+  var extractTextField = (body, names) => {
+    for (const container of [body, body?.data, body?.result]) {
+      if (!isRecord(container)) continue;
+      for (const name of names) {
+        const text = textFromValue(container[name]);
+        if (text) return text;
+      }
+    }
+    return "";
+  };
+
+  // src/core/http.js
+  function spendBudget(budget, clock = Date.now) {
+    if (!budget) return;
+    if (budget.remaining <= 0 || clock() >= budget.deadline)
+      throw pluginError(
+        budget.code ?? "PROVIDER_BUDGET_EXHAUSTED",
+        "\u8BF7\u6C42\u6216\u65F6\u95F4\u9884\u7B97\u5DF2\u7528\u5C3D\u3002"
+      );
+    budget.remaining--;
+  }
+  async function requestWithTimeout(runtime, url, options, timeoutCode = "CHKSZ_REQUEST_TIMEOUT") {
+    const timeout = Number(options?.timeout) > 0 ? Number(options.timeout) : 2e4;
+    let timer;
+    try {
+      return await Promise.race([
+        Promise.resolve().then(() => runtime.request(url, options)),
+        new Promise((_, reject) => {
+          timer = setTimeout(
+            () => reject(
+              pluginError(
+                timeoutCode,
+                timeoutCode === "CHKSZ_RESOLUTION_TIMEOUT" ? "SPlayer \u64AD\u653E\u5730\u5740\u89E3\u6790\u5DF2\u8FBE\u5230\u65F6\u95F4\u4E0A\u9650\u3002" : `\u8BF7\u6C42\u8D85\u8FC7 ${timeout} \u6BEB\u79D2\u3002`
+              )
+            ),
+            timeout
+          );
+        })
+      ]);
+    } finally {
+      if (timer !== void 0) clearTimeout(timer);
+    }
+  }
+  var createBudgetedRequester = ({ runtime, deadline = Infinity, budget, clock = Date.now }) => async (url, options = {}) => {
+    const remaining = deadline - clock();
+    if (remaining <= 0)
+      throw pluginError(
+        "CHKSZ_RESOLUTION_TIMEOUT",
+        "SPlayer \u64AD\u653E\u5730\u5740\u89E3\u6790\u5DF2\u8FBE\u5230\u65F6\u95F4\u4E0A\u9650\u3002"
+      );
+    const stageRemaining = budget ? budget.deadline - clock() : Infinity;
+    if (budget && (budget.remaining <= 0 || stageRemaining <= 0)) {
+      throw pluginError(
+        budget.code ?? "PROVIDER_BUDGET_EXHAUSTED",
+        "\u6E20\u9053\u5DF2\u8FBE\u5230\u8BF7\u6C42\u6216\u65F6\u95F4\u4E0A\u9650\u3002"
+      );
+    }
+    if (budget) budget.remaining--;
+    const requested = options.timeout > 0 ? options.timeout : 2e4;
+    const timeout = Math.max(1, Math.min(requested, remaining, stageRemaining));
+    const code = remaining <= Math.min(requested, stageRemaining) ? "CHKSZ_RESOLUTION_TIMEOUT" : stageRemaining <= requested ? budget.code ?? "PROVIDER_BUDGET_EXHAUSTED" : "CHKSZ_REQUEST_TIMEOUT";
+    return requestWithTimeout(runtime, url, { ...options, timeout }, code);
+  };
+
+  // src/core/probe.js
+  function createProbe(runtime, sessions2) {
+    const { assertCurrentSession } = sessions2;
+    const requestWithTimeout2 = (url, options, code) => requestWithTimeout(runtime, url, options, code);
+    const PROBE_TIMEOUT = 4e3;
+    const PROBE_RANGE = "bytes=0-3";
+    const UNREACHABLE_PROBE_CODES = /* @__PURE__ */ new Set([
+      "CHKSZ_REQUEST_TIMEOUT",
+      "PLUGIN_REQUEST_TIMEOUT",
+      "PLUGIN_NETWORK_ERROR",
+      "REQUEST_TIMEOUT",
+      "ETIMEDOUT",
+      "ESOCKETTIMEDOUT",
+      "ENOTFOUND",
+      "ECONNREFUSED",
+      "ECONNRESET",
+      "EAI_AGAIN"
+    ]);
+    const isProbeBodyEmpty = (body) => {
+      if (body === void 0 || body === null || body === "") return true;
+      if (typeof body === "string") return body.length === 0;
+      if (typeof body.byteLength === "number") return body.byteLength === 0;
+      if (typeof body.length === "number") return body.length === 0;
+      return false;
+    };
+    const probeDelivery = async (url, state, deadline, { strict = false, globalBudget } = {}) => {
+      assertCurrentSession(state);
+      const cached = readCache(state.probes, url);
+      if (cached !== void 0) return cached;
+      const remaining = Number.isFinite(deadline) ? deadline - Date.now() : Infinity;
+      if (remaining <= 0) return "";
+      let response;
+      spendBudget(globalBudget);
+      try {
+        response = await requestWithTimeout2(url, {
+          method: "GET",
+          headers: { Range: PROBE_RANGE },
+          responseType: "arraybuffer",
+          timeout: Math.max(1, Math.min(PROBE_TIMEOUT, remaining))
+        });
+      } catch (error) {
+        if (isTerminalError(error)) throw error;
+        assertCurrentSession(state);
+        if (!UNREACHABLE_PROBE_CODES.has(String(error?.code))) {
+          runtime.log.debug(
+            `\u4EA4\u4ED8\u4F53\u68C0\u65E0\u6CD5\u5224\u5B9A\uFF0C\u6309\u53EF\u7528\u5904\u7406\uFF1A${redactSensitiveData(error?.message ?? error)}`
+          );
+          return "";
+        }
+        const reason = `\u5730\u5740\u6253\u4E0D\u5F00\uFF08${redactSensitiveData(error?.message ?? error)}\uFF09`;
+        writeCache(state.probes, url, reason, Date.now() + CACHE_TTL);
+        return reason;
+      }
+      assertCurrentSession(state);
+      const status = Number(response?.status) || 0;
+      if (status < 200 || status >= 300) {
+        const reason = `\u5730\u5740\u8FD4\u56DE HTTP ${status}`;
+        writeCache(state.probes, url, reason, Date.now() + CACHE_TTL);
+        return reason;
+      }
+      if (strict) {
+        const contentType = getHeader(response?.headers, "content-type");
+        if (/^text\//i.test(contentType)) {
+          const reason = `\u5730\u5740\u8FD4\u56DE\u7684\u662F\u7F51\u9875\uFF08Content-Type ${redactSensitiveData(contentType)}\uFF09`;
+          writeCache(state.probes, url, reason, Date.now() + CACHE_TTL);
+          return reason;
+        }
+        if (isProbeBodyEmpty(response?.body)) {
+          const reason = "\u5730\u5740\u6CA1\u6709\u8FD4\u56DE\u4EFB\u4F55\u6570\u636E";
+          writeCache(state.probes, url, reason, Date.now() + CACHE_TTL);
+          return reason;
+        }
+      }
+      writeCache(state.probes, url, "", Date.now() + CACHE_TTL);
+      return "";
+    };
+    return { probeDelivery };
+  }
+
+  // src/core/matcher.js
   var DURATION_TOLERANCE_SECONDS = 20;
   var SEARCH_RESULT_LIMIT = 10;
+  var SEARCH_KEYWORD_MAX_LENGTH = 60;
   var CROSS_PLATFORM_MAX_CANDIDATES = 3;
+  var ARTIST_SEPARATOR = /[/、,，&]/;
+  var TITLE_BRACKET_PATTERN = /[（(\[【][^）)\]】]{0,40}[）)\]】]/g;
+  var TITLE_TRAILING_VARIANT_PATTERN = /[\s\-–—_]+(?:live|remaster(?:ed)?|version|ver\.?|instrumental|inst\.?|off\s*vocal|伴奏|现场|演唱会).*$/i;
+  var stripTitleVariant = (value) => {
+    const original = textOrEmpty(value);
+    const stripped = original.replace(TITLE_BRACKET_PATTERN, " ").replace(TITLE_TRAILING_VARIANT_PATTERN, "").replace(/\s+/g, " ").trim();
+    return stripped || original;
+  };
+  var getTrackDescriptor = (musicInfo) => ({
+    name: textOrEmpty(musicInfo?.name),
+    singer: textOrEmpty(musicInfo?.singer),
+    interval: textOrEmpty(musicInfo?.interval)
+  });
+  var normaliseText = (value) => String(value ?? "").toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, "");
+  var splitArtists = (value) => String(value ?? "").split(ARTIST_SEPARATOR).map(normaliseText).filter(Boolean);
+  var exactlyEqual = (a, b) => Boolean(a) && Boolean(b) && a === b;
+  var parseDurationSeconds = (value) => {
+    if (typeof value === "number") {
+      if (!Number.isFinite(value) || value <= 0) return 0;
+      return value >= 36e3 ? value / 1e3 : value;
+    }
+    const text = textOrEmpty(value);
+    const clock = /^(\d{1,3}):(\d{2})$/.exec(text);
+    if (clock) return Number(clock[1]) * 60 + Number(clock[2]);
+    return parseDurationSeconds(Number(text));
+  };
+  var isVariantFallback = (wantedTitle, candidateTitle) => {
+    const wanted = textOrEmpty(wantedTitle);
+    const candidate = textOrEmpty(candidateTitle);
+    const wantedBase = stripTitleVariant(wanted);
+    const candidateBase = stripTitleVariant(candidate);
+    if (normaliseText(wantedBase) === normaliseText(wanted)) return false;
+    if (normaliseText(candidateBase) !== normaliseText(candidate)) return false;
+    return exactlyEqual(normaliseText(wantedBase), normaliseText(candidateBase));
+  };
+  var matchScore = (track, candidate, {
+    requireSinger = false,
+    requireDuration = false,
+    requireDurationForRelaxed = false
+  } = {}) => {
+    if (!isRecord(candidate)) return 0;
+    const wantedName = normaliseText(track.name);
+    const candidateName = normaliseText(candidate.name);
+    const exact = exactlyEqual(wantedName, candidateName);
+    const relaxed = !exact && isVariantFallback(track.name, candidate.name);
+    if (!exact && !relaxed) return 0;
+    const wantedArtists = splitArtists(track.singer);
+    const candidateArtists = splitArtists(candidate.singer);
+    if (requireSinger && !wantedArtists.length) return 0;
+    if (wantedArtists.length && (!candidateArtists.length || !wantedArtists.some(
+      (artist) => candidateArtists.some((other) => exactlyEqual(artist, other))
+    ))) {
+      return 0;
+    }
+    const wantedSeconds = parseDurationSeconds(track.interval);
+    const candidateSeconds = parseDurationSeconds(
+      candidate.interval ?? candidate.duration
+    );
+    if (requireDuration && wantedSeconds && !candidateSeconds) return 0;
+    if (requireDurationForRelaxed && relaxed && wantedSeconds && !candidateSeconds)
+      return 0;
+    if (wantedSeconds && candidateSeconds && Math.abs(wantedSeconds - candidateSeconds) > DURATION_TOLERANCE_SECONDS) {
+      return 0;
+    }
+    return exact ? 2 : 1;
+  };
+  var buildSearchKeyword = (track) => {
+    const primaryArtist = track.singer.split(ARTIST_SEPARATOR)[0].trim();
+    const title = stripTitleVariant(track.name).slice(0, SEARCH_KEYWORD_MAX_LENGTH).trim();
+    const keyword = [title, primaryArtist].filter(Boolean).join(" ");
+    return keyword.length > SEARCH_KEYWORD_MAX_LENGTH ? title : keyword;
+  };
+  var createTrackMatcher = () => ({
+    descriptor: getTrackDescriptor,
+    keyword: buildSearchKeyword,
+    stripTitleVariant,
+    score: matchScore
+  });
+  var trackMatcher = createTrackMatcher();
+  var normaliseCandidate = (candidate) => {
+    if (!isRecord(candidate) || textOrEmpty(candidate.singer)) return candidate;
+    const singer = textOrEmpty(candidate.artist || candidate.artists);
+    return singer ? { ...candidate, singer } : candidate;
+  };
+  var extractCandidates = (body) => {
+    for (const container of [body, body?.data, body?.result]) {
+      if (Array.isArray(container)) return container;
+      if (Array.isArray(container?.list)) return container.list;
+    }
+    return [];
+  };
+  var extractTrackDetails = (body) => {
+    for (const container of [body, body?.data, body?.result]) {
+      if (!isRecord(container)) continue;
+      const details = {};
+      for (const key of [
+        "name",
+        "singer",
+        "artist",
+        "artists",
+        "interval",
+        "duration"
+      ]) {
+        if (container[key] !== void 0 && container[key] !== null && container[key] !== "") {
+          details[key] = container[key];
+        }
+      }
+      if (!details.singer) {
+        const singer = textOrEmpty(details.artist || details.artists);
+        if (singer) details.singer = singer;
+      }
+      if (Object.keys(details).length > 0) return details;
+    }
+    return {};
+  };
+
+  // src/providers/contract.js
+  function validateProviders(providers2) {
+    const ids = /* @__PURE__ */ new Set();
+    for (const provider of providers2) {
+      if (!provider.id || ids.has(provider.id) || !["primary", "thirdParty"].includes(provider.tier) || !Array.isArray(provider.stages) || !Array.isArray(provider.supportedSources) || typeof provider.createState !== "function" || typeof provider.checkAvailability !== "function" || typeof provider.classifyError !== "function" || !provider.capabilities)
+        throw new Error("Invalid provider contract.");
+      ids.add(provider.id);
+    }
+    return providers2;
+  }
+
+  // src/core/router.js
+  var DEFAULT_ROUTES = [
+    { stage: "same", tier: "primary" },
+    { stage: "same", tier: "thirdParty" },
+    { stage: "cross", tier: "primary" },
+    { stage: "cross", tier: "thirdParty" }
+  ];
+  function createRouter({
+    runtime,
+    sessions: sessions2,
+    providers: providers2,
+    routeTable = DEFAULT_ROUTES,
+    clock = Date.now,
+    totalBudget = 18e3,
+    totalRequests = 64,
+    timers = { setTimeout, clearTimeout }
+  }) {
+    validateProviders(providers2);
+    const ordered = (config, tier) => providers2.filter((p) => p.tier === tier).map((provider, index) => ({ provider, index })).sort((a, b) => {
+      const rank = (id) => {
+        const i = config.fallbackChannelOrder.indexOf(id);
+        return i < 0 ? Infinity : i;
+      };
+      return rank(a.provider.id) - rank(b.provider.id) || a.index - b.index;
+    }).map(({ provider }) => provider);
+    function assertActive(ctx) {
+      sessions2.assertCurrentSession(ctx.state);
+      if (ctx.expired || clock() >= ctx.deadline)
+        throw pluginError(
+          "CHKSZ_RESOLUTION_TIMEOUT",
+          "SPlayer \u64AD\u653E\u5730\u5740\u89E3\u6790\u5DF2\u8FBE\u5230\u65F6\u95F4\u4E0A\u9650\u3002"
+        );
+    }
+    async function attempt(provider, task, ctx) {
+      assertActive(ctx);
+      const redact = createRedactor(provider.redactionRules);
+      const trace = {
+        providerId: provider.id,
+        providerName: provider.name,
+        stage: task.stage,
+        tier: provider.tier,
+        status: "skipped",
+        reason: "",
+        error: null
+      };
+      ctx.attempts.push(trace);
+      const config = ctx.state.config;
+      if (config.disabledChannels.includes(provider.id)) {
+        trace.reason = "\u6E20\u9053\u5DF2\u7981\u7528\uFF0C\u672A\u53D1\u8D77\u8BF7\u6C42";
+        return null;
+      }
+      if (provider.tier === "thirdParty" && !config.thirdPartyFallback) {
+        trace.reason = "\u7B2C\u4E09\u65B9\u514D\u8D39\u515C\u5E95\u672A\u5F00\u542F\uFF0C\u8BF7\u624B\u52A8\u5F00\u542F\u4EE5\u5141\u8BB8\u5411\u7B2C\u4E09\u65B9\u53D1\u9001\u6B4C\u66F2 ID \u6216\u6B4C\u540D";
+        return null;
+      }
+      if (!provider.supportedSources.includes(task.source) || typeof provider.capabilities[task.capability] !== "function") {
+        trace.reason = "\u4E0D\u652F\u6301\u6B64\u6765\u6E90\u6216\u80FD\u529B";
+        return null;
+      }
+      const available = await provider.checkAvailability(ctx.state, task);
+      assertActive(ctx);
+      if (!available.ok) {
+        trace.reason = redact(available.reason ?? "\u6E20\u9053\u4E0D\u53EF\u7528");
+        trace.status = available.cooldown ? "cooldown" : "skipped";
+        if (available.code)
+          trace.error = { code: available.code, message: trace.reason };
+        return null;
+      }
+      const ticket = provider.managesServiceBreakers ? void 0 : ctx.state.breaker.acquire(provider.id);
+      if (!provider.managesServiceBreakers && !ticket) {
+        trace.status = "cooldown";
+        trace.reason = `\u670D\u52A1\u6545\u969C\u51B7\u5374\u4E2D\u6216\u534A\u5F00\u63A2\u6D4B\u6B63\u5728\u8FDB\u884C\uFF08${Math.max(0, Math.ceil((ctx.state.breaker.inspect(provider.id).openUntil - clock()) / 1e3))} \u79D2\uFF09\uFF0C\u672A\u53D1\u8D77\u8BF7\u6C42`;
+        runtime.log.warn(`${provider.name}${trace.reason}`);
+        return null;
+      }
+      if (ticket) ctx.tickets.add(ticket);
+      try {
+        const result = await provider.capabilities[task.capability](task, ctx);
+        assertActive(ctx);
+        const hit = task.capability === "resolveUrl" ? Boolean(result?.url) : task.capability === "search" ? Boolean(result?.list?.length) : task.capability === "cover" ? Boolean(result?.url) : Boolean(result?.lyric || result?.awlyric);
+        trace.status = hit ? "hit" : "miss";
+        trace.reason = hit ? "\u5DF2\u8FD4\u56DE\u7ED3\u679C" : "\u672A\u5339\u914D\u5230\u53EF\u7528\u7ED3\u679C";
+        ctx.state.breaker.complete(ticket, hit ? "success" : "candidate");
+        if (hit) return result;
+        return null;
+      } catch (error) {
+        const kind = isTerminalError(error) ? "terminal" : provider.classifyError(error);
+        trace.status = "error";
+        trace.error = {
+          code: error?.code ?? "PROVIDER_ERROR",
+          message: redact(error?.message ?? error)
+        };
+        trace.reason = kind;
+        if (!["terminal", "service", "candidate"].includes(kind)) {
+          ctx.state.breaker.complete(ticket, "candidate");
+          throw pluginError(
+            "FALLBACK_CLASSIFY_INVALID",
+            `provider ${provider.id} \u8FD4\u56DE\u4E86\u672A\u77E5\u7684\u5931\u8D25\u5206\u7C7B\uFF1A${String(kind)}\u3002`
+          );
+        }
+        ctx.state.breaker.complete(
+          ticket,
+          kind === "service" ? "service" : "candidate",
+          error?.retryAfterSeconds
+        );
+        if (kind === "terminal") throw error;
+        if (kind === "service") provider.onServiceError?.(ctx.state, error);
+        if (provider.tier === "primary" && task.stage === "same") {
+          ctx.primaryError = error;
+          ctx.primaryProvider = provider;
+        }
+        runtime.log.warn(
+          `${provider.name}${kind === "service" ? "\u514D\u8D39\u6E90\u515C\u5E95\u5931\u8D25" : `\u5019\u9009\uFF08${error?.candidateId ?? task.id}\uFF09\u4E0D\u53EF\u7528`}\uFF1A${trace.error.message}`
+        );
+        return null;
+      } finally {
+        ctx.tickets.delete(ticket);
+      }
+    }
+    function context(state, budget = totalBudget) {
+      const deadline = clock() + budget;
+      const globalBudget = {
+        remaining: totalRequests,
+        deadline,
+        code: "CHKSZ_RESOLUTION_TIMEOUT"
+      };
+      return {
+        state,
+        deadline,
+        globalBudget,
+        attempts: [],
+        private: /* @__PURE__ */ new Map(),
+        tickets: /* @__PURE__ */ new Set(),
+        expired: false,
+        request: createBudgetedRequester({
+          runtime,
+          deadline,
+          budget: globalBudget,
+          clock
+        })
+      };
+    }
+    async function bounded(ctx, operation) {
+      let timer;
+      try {
+        return await Promise.race([
+          Promise.resolve().then(operation),
+          new Promise((_, reject) => {
+            timer = timers.setTimeout(
+              () => {
+                ctx.expired = true;
+                for (const ticket of ctx.tickets)
+                  ctx.state.breaker.complete(ticket, "candidate");
+                reject(
+                  pluginError(
+                    "CHKSZ_RESOLUTION_TIMEOUT",
+                    "SPlayer \u64AD\u653E\u5730\u5740\u89E3\u6790\u5DF2\u8FBE\u5230\u65F6\u95F4\u4E0A\u9650\u3002"
+                  )
+                );
+              },
+              Math.max(1, ctx.deadline - clock())
+            );
+          })
+        ]);
+      } finally {
+        if (timer !== void 0) timers.clearTimeout(timer);
+      }
+    }
+    function failure(ctx, track) {
+      const primary = ctx.attempts.filter((a) => a.tier === "primary" && a.error);
+      const selected = ctx.primaryProvider?.diagnoseFailure?.({
+        attempts: ctx.attempts,
+        track,
+        source: ctx.source
+      }) ?? primary.filter((a) => a.status === "error").at(-1)?.error ?? primary.at(-1)?.error;
+      const detail = ctx.attempts.map(
+        (a) => `${a.providerName} ${a.stage}/${a.tier} ${a.status}\uFF1A${a.error?.message ?? a.reason}`
+      ).join("\uFF1B");
+      return pluginError(
+        selected?.code ?? "CHKSZ_TRACK_UNAVAILABLE",
+        `${selected?.message ?? `\u672A\u5339\u914D\u5230\u300A${track.name}\u300B\u7684\u64AD\u653E\u5730\u5740\uFF0C\u8BF7\u68C0\u67E5\u6E20\u9053\u8BBE\u7F6E\u3002`} ${detail}`,
+        { attempts: ctx.attempts }
+      );
+    }
+    async function resolve(input) {
+      const state = sessions2.getSession();
+      const track = trackMatcher.descriptor(input.track);
+      const quality = ["lq", "sq", "hq", "lossless", "hi-res"].includes(
+        input.quality
+      ) ? input.quality : "hq";
+      const key = JSON.stringify([
+        input.source,
+        String(input.id),
+        quality,
+        track
+      ]);
+      const result = await sharePending(state, state.pending, key, async () => {
+        const ctx = context(state);
+        ctx.source = input.source;
+        return bounded(ctx, async () => {
+          for (const slot of routeTable) {
+            if (slot.stage === "cross" && (!state.config.crossPlatformFallback || !track.name))
+              continue;
+            for (const provider of ordered(state.config, slot.tier)) {
+              if (!provider.stages.includes(slot.stage)) continue;
+              if (ctx.primaryError && (provider.tier === "thirdParty" || slot.stage === "cross") && ctx.primaryProvider?.canFallback?.(ctx.primaryError) === false)
+                continue;
+              const value = await attempt(
+                provider,
+                {
+                  ...input,
+                  id: slot.stage === "cross" ? "" : input.id,
+                  track,
+                  quality,
+                  stage: slot.stage,
+                  capability: "resolveUrl"
+                },
+                ctx
+              );
+              if (value) return value;
+            }
+          }
+          throw failure(ctx, track);
+        });
+      });
+      sessions2.assertCurrentSession(state);
+      return { ...result };
+    }
+    async function metadata(capability, task) {
+      const state = sessions2.getSession(), ctx = context(state, 1e4);
+      ctx.source = task.source;
+      return bounded(ctx, async () => {
+        for (const tier of ["primary", "thirdParty"])
+          for (const provider of ordered(state.config, tier)) {
+            const result = await attempt(
+              provider,
+              { ...task, stage: "same", capability },
+              ctx
+            );
+            if (result) return result;
+          }
+        if (ctx.attempts.some((a) => a.status === "error" || a.error))
+          throw failure(ctx, { name: task.keyword ?? "" });
+        return capability === "search" ? { list: [] } : capability === "cover" ? { url: "" } : { lyric: "", tlyric: "", rlyric: "", awlyric: "" };
+      });
+    }
+    return {
+      resolve,
+      searchMetadata: (task) => metadata("search", task),
+      getLyric: (task) => metadata("lyric", task),
+      getCover: (task) => metadata("cover", task)
+    };
+  }
+
+  // src/core/platforms.js
+  var PLATFORMS = {
+    wy: { name: "ChKSz \u7F51\u6613\u4E91", ids: ["id", "songId", "songmid"] },
+    tx: { name: "ChKSz QQ \u97F3\u4E50", ids: ["songmid", "mid", "id", "songId"] },
+    kg: { name: "ChKSz \u9177\u72D7", ids: ["hash", "id", "songId"] }
+  };
+  function getMusicId(source, musicInfo) {
+    if (!PLATFORMS[source])
+      throw pluginError(
+        "CHKSZ_SOURCE_UNSUPPORTED",
+        `\u4E0D\u652F\u6301\u7684 SPlayer \u97F3\u6E90\uFF1A${String(source)}\u3002`
+      );
+    if (!isRecord(musicInfo))
+      throw pluginError("CHKSZ_TRACK_INVALID", "SPlayer \u672A\u63D0\u4F9B\u6709\u6548\u7684\u6B4C\u66F2\u4FE1\u606F\u3002");
+    for (const key of PLATFORMS[source].ids) {
+      const value = musicInfo[key];
+      if (typeof value === "string" && value.trim()) return value.trim();
+      if (typeof value === "number" && Number.isFinite(value))
+        return String(value);
+    }
+    throw pluginError("CHKSZ_TRACK_INVALID", "\u6B4C\u66F2\u7F3A\u5C11\u5E73\u53F0 ID\uFF0C\u65E0\u6CD5\u8BF7\u6C42\u97F3\u6E90\u3002");
+  }
+
+  // src/core/runtime-adapter.js
+  var createRuntimeAdapter = (runtime) => ({
+    register(metadata) {
+      runtime.register(metadata);
+    },
+    bind({ musicUrl, musicLyric, musicPic, musicSearch }) {
+      runtime.on("musicUrl", musicUrl);
+      runtime.on("musicLyric", musicLyric);
+      runtime.on("musicPic", musicPic);
+      runtime.on("musicSearch", musicSearch);
+    }
+  });
+  var registration = {
+    sources: Object.fromEntries(
+      Object.entries(PLATFORMS).map(([source, { name }]) => [
+        source,
+        {
+          name,
+          actions: ["musicUrl", "musicLyric", "musicPic", "musicSearch"],
+          qualities: ["lq", "sq", "hq", "lossless", "hi-res"]
+        }
+      ])
+    ),
+    settings: [
+      {
+        key: "apiKey",
+        type: "text",
+        label: "ChKSz API Key",
+        default: "",
+        placeholder: "chksz_...",
+        description: "\u53EF\u9009\uFF1B\u4E0D\u914D\u7F6E\u65F6\u4EC5\u53EF\u4F7F\u7528\u5DF2\u624B\u52A8\u5F00\u542F\u7684\u7B2C\u4E09\u65B9\u514D\u8D39\u515C\u5E95\u3002\u4EC5\u4FDD\u5B58\u5728\u672C\u673A\u8BBE\u7F6E\u4E2D\uFF0C\u4E0D\u8981\u5206\u4EAB\u914D\u7F6E\u6587\u4EF6\u3002"
+      },
+      {
+        key: "crossPlatformFallback",
+        type: "switch",
+        label: "\u4E3B\u6E20\u9053\u4E0D\u53EF\u7528\u65F6\u8DE8\u5E73\u53F0\u515C\u5E95",
+        default: true,
+        description: "\u6309\u6B4C\u540D\u3001\u6B4C\u624B\u548C\u65F6\u957F\u5728\u5176\u4ED6\u5E73\u53F0\u5339\u914D\u540C\u4E00\u9996\u6B4C\uFF0C\u518D\u4F7F\u7528\u76EE\u6807\u5E73\u53F0\u81EA\u5DF1\u7684 ID \u89E3\u6790\u3002ChKSz \u5339\u914D\u4F1A\u6D88\u8017\u989D\u5916\u989D\u5EA6\u3002"
+      },
+      {
+        key: "thirdPartyFallback",
+        type: "switch",
+        label: "\u7B2C\u4E09\u65B9\u514D\u8D39\u6E90\u515C\u5E95",
+        default: false,
+        description: "\u624B\u52A8\u5F00\u542F\u540E\u4F1A\u5411\u7B2C\u4E09\u65B9\u6E90\u53D1\u9001\u6B4C\u66F2 ID \u6216\u6B4C\u540D\u3002\u4E0D\u6D88\u8017 ChKSz \u989D\u5EA6\uFF1B\u97F3\u8D28\u4E0A\u9650\u4F9D\u5404\u6E90\u800C\u5B9A\u3002\u8BF7\u4E86\u89E3\u6B64\u9690\u79C1\u8FB9\u754C\u540E\u5F00\u542F\u3002"
+      },
+      {
+        key: "fallbackChannelOrder",
+        type: "text",
+        label: "\u9AD8\u7EA7\uFF1A\u6E20\u9053\u987A\u5E8F",
+        default: "",
+        placeholder: "jianbin",
+        description: "\u9017\u53F7\u5206\u9694\u6E20\u9053 ID\uFF1B\u7559\u7A7A\u6309\u6CE8\u518C\u987A\u5E8F\u3002\u4EC5\u5728\u540C\u4E00\u9636\u6BB5\u3001\u540C\u4E00\u5C42\u7EA7\u5185\u91CD\u6392\u3002"
+      },
+      {
+        key: "disabledChannels",
+        type: "text",
+        label: "\u9AD8\u7EA7\uFF1A\u7981\u7528\u6E20\u9053",
+        default: "",
+        placeholder: "jianbin",
+        description: "\u9017\u53F7\u6216\u6362\u884C\u5206\u9694\u6E20\u9053 ID\uFF1B\u7981\u7528\u540E\u8BE5\u6E20\u9053\u4E0D\u4F1A\u53D1\u9001\u4EFB\u4F55\u8BF7\u6C42\uFF0C\u5305\u62EC\u5143\u6570\u636E\u4E0E\u521D\u59CB\u5316\u8BF7\u6C42\u3002"
+      },
+      {
+        key: "directSearchFallback",
+        type: "switch",
+        label: "ChKSz \u641C\u7D22\u4E0D\u53EF\u7528\u65F6\u6539\u7528 QQ \u97F3\u4E50\u516C\u5F00\u641C\u7D22",
+        default: true,
+        description: "QQ \u516C\u5F00\u641C\u7D22\u627E mid\uFF0C\u518D\u4EA4\u7ED9 ChKSz \u89E3\u6790\uFF1B\u516C\u5F00\u641C\u7D22\u4E0D\u6D88\u8017 ChKSz \u989D\u5EA6\u3002"
+      },
+      {
+        key: "smartCache",
+        type: "switch",
+        label: "\u667A\u80FD\u8BF7\u6C42\u590D\u7528",
+        default: true,
+        description: "\u5408\u5E76\u76F8\u540C\u64AD\u653E\u8BF7\u6C42\uFF1B\u7F13\u5B58\u660E\u786E\u6709\u6548\u7684\u5730\u5740\u4E0E\u641C\u7D22\u7ED3\u679C\uFF0C\u77ED\u6682\u8DF3\u8FC7\u4E0D\u53EF\u7528\u97F3\u8D28\u3002\u5207\u6362\u914D\u7F6E\u4F1A\u6E05\u7A7A\u3002"
+      },
+      {
+        key: "playableFirst",
+        type: "switch",
+        label: "\u53EF\u64AD\u653E\u4F18\u5148\uFF08\u6BCD\u5E26\u6863\u7559\u5230\u6700\u540E\uFF09",
+        default: false,
+        description: "\u7F51\u7EDC\u6216\u8BBE\u5907\u65E0\u6CD5\u52A0\u8F7D\u6BCD\u5E26\u65F6\uFF0C\u5148\u53D6 hires\u3001\u65E0\u635F\u7B49\u901A\u7528\u6863\u4F4D\uFF0C\u628A\u7F51\u6613\u4E91\u6BCD\u5E26/\u97F3\u6548\u6863\u7559\u5230\u6700\u540E\u3002"
+      },
+      {
+        key: "verifyDelivery",
+        type: "switch",
+        label: "\u4EA4\u4ED8\u4F53\u68C0\uFF08\u8FD4\u56DE\u524D\u9A8C\u8BC1\u5730\u5740\u80FD\u62C9\u6D41\uFF09",
+        default: true,
+        description: "\u5148\u53D6\u64AD\u653E\u5730\u5740\u7684\u524D\u51E0\u4E2A\u5B57\u8282\u786E\u8BA4\u53EF\u8BBF\u95EE\uFF1BCDN \u8BF7\u6C42\u4E0D\u6D88\u8017 ChKSz \u989D\u5EA6\u3002"
+      },
+      {
+        key: "economyMode",
+        type: "switch",
+        label: "\u7701\u914D\u989D\u6A21\u5F0F\uFF08\u51CF\u5C11\u97F3\u8D28\u4E0E\u5019\u9009\u63A2\u6D4B\uFF09",
+        default: false,
+        description: "\u4EC5\u5C1D\u8BD5\u76EE\u6807\u4E0E\u6807\u51C6\u97F3\u8D28\uFF1BChKSz \u6BCF\u4E2A\u8DE8\u5E73\u53F0\u6765\u6E90\u4EC5\u63A2\u6D4B\u4E00\u4E2A\u5019\u9009\uFF0C\u6700\u591A\u56DB\u6B21\u8BF7\u6C42\u3002\u53EF\u80FD\u9519\u8FC7\u53EF\u64AD\u7248\u672C\u3002"
+      },
+      {
+        key: "metadataFallback",
+        type: "switch",
+        label: "\u5141\u8BB8\u4E3A\u6B4C\u8BCD\u548C\u5C01\u9762\u989D\u5916\u8BF7\u6C42",
+        default: true,
+        description: "\u5173\u95ED\u540E\u53EA\u4F7F\u7528\u5DF2\u6709\u7F13\u5B58\u548C\u4F9B\u7ED9\u7684\u5143\u6570\u636E\uFF0C\u4E0D\u4E3A\u6B4C\u8BCD\u3001\u5C01\u9762\u6216\u5BBF\u4E3B\u641C\u7D22\u989D\u5916\u8BF7\u6C42\u3002"
+      }
+    ]
+  };
+  function bindRouter(runtime, router) {
+    const adapter = createRuntimeAdapter(runtime);
+    adapter.register(registration);
+    adapter.bind({
+      musicUrl: ({ source, quality, musicInfo }) => router.resolve({
+        source,
+        quality,
+        id: getMusicId(source, musicInfo),
+        track: musicInfo
+      }),
+      musicLyric: ({ source, musicInfo }) => router.getLyric({ source, id: getMusicId(source, musicInfo) }),
+      musicPic: ({ source, musicInfo }) => {
+        if (!PLATFORMS[source])
+          throw pluginError(
+            "CHKSZ_SOURCE_UNSUPPORTED",
+            `\u4E0D\u652F\u6301\u7684 SPlayer \u97F3\u6E90\uFF1A${String(source)}\u3002`
+          );
+        const supplied = [
+          musicInfo?.cover,
+          musicInfo?.picUrl,
+          musicInfo?.album?.picUrl,
+          musicInfo?.album?.cover
+        ].find(
+          (value) => typeof value === "string" && /^https?:\/\//i.test(value)
+        );
+        return supplied ? Promise.resolve({ url: supplied }) : router.getCover({ source, id: getMusicId(source, musicInfo) });
+      },
+      musicSearch: (task) => {
+        if (!PLATFORMS[task.source])
+          throw pluginError(
+            "CHKSZ_SOURCE_UNSUPPORTED",
+            `\u4E0D\u652F\u6301\u7684 SPlayer \u97F3\u6E90\uFF1A${String(task.source)}\u3002`
+          );
+        return router.searchMetadata(task);
+      }
+    });
+  }
+
+  // src/providers/chksz/policies.js
+  var API_BASE_URL = "https://api.chksz.com";
+  var isAccountError = (error) => /^CHKSZ_(CONFIG_|RATE_LIMITED$|HTTP_(401|402|403|429)$)/.test(
+    String(error?.code)
+  );
+  var isCrossPlatformLimitError = (error) => error?.code === "CHKSZ_CROSS_PLATFORM_LIMIT";
   var CROSS_PLATFORM_REQUEST_BUDGET = 8;
   var CROSS_PLATFORM_TIME_BUDGET = 1e4;
   var CROSS_PLATFORM_LIMIT_ERROR = "CHKSZ_CROSS_PLATFORM_LIMIT";
   var CROSS_PLATFORM_UNAVAILABLE_ERROR = "CHKSZ_CROSS_PLATFORM_UNAVAILABLE";
   var CHANNEL_COOLDOWN_ERROR = "CHKSZ_CHANNEL_COOLDOWN";
   var RATE_LIMIT_ERROR = "CHKSZ_RATE_LIMITED";
-  var RESOLUTION_TIME_BUDGET = 18e3;
-  var RESOLUTION_TIMEOUT_ERROR = "CHKSZ_RESOLUTION_TIMEOUT";
-  var REQUEST_TIMEOUT_ERROR = "CHKSZ_REQUEST_TIMEOUT";
   var NETWORK_ERROR = "CHKSZ_NETWORK_ERROR";
-  var CACHE_LIMIT = 128;
-  var CACHE_TTL = 5 * 6e4;
-  var UNAVAILABLE_TTL = 6e4;
-  var URL_EXPIRY_MARGIN = 3e4;
-  var RATE_LIMIT_COOLDOWN = 6e4;
-  var MAX_RATE_LIMIT_COOLDOWN = 15 * 6e4;
-  var CHANNEL_COOLDOWN = 2 * 6e4;
-  var MAX_CHANNEL_COOLDOWN = 15 * 6e4;
-  var RETRY_AFTER_HTTP_DATE_PATTERNS = [
-    /^[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$/,
-    /^[A-Za-z]+, \d{2}-[A-Za-z]{3}-\d{2} \d{2}:\d{2}:\d{2} GMT$/,
-    /^[A-Za-z]{3} [A-Za-z]{3} {1,2}\d{1,2} \d{2}:\d{2}:\d{2} \d{4}$/
-  ];
   var SEARCH_OUTAGE_THRESHOLD = 3;
-  var SEARCH_KEYWORD_MAX_LENGTH = 60;
-  var DIRECT_SEARCH_SETTING = "directSearchFallback";
   var DIRECT_SEARCH_ERROR = "CHKSZ_DIRECT_SEARCH_FAILED";
   var QQ_PUBLIC_SEARCH_URL = "https://u.y.qq.com/cgi-bin/musicu.fcg";
   var DIRECT_SEARCH_TIMEOUT = 4e3;
-  var JIANBIN_SETTING = "jianbinFallback";
-  var JIANBIN_BASE_URL = "https://www.jbsou.cn/";
-  var JIANBIN_CHANNEL_KEY = "jianbin";
-  var JIANBIN_CACHE_VERSION = "jianbin:v1";
-  var JIANBIN_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-  var JIANBIN_REQUEST_BUDGET = 6;
-  var JIANBIN_SAME_TYPE_DEADLINE = 4e3;
-  var JIANBIN_CROSS_TYPE_DEADLINE = 6e3;
-  var JIANBIN_BOOTSTRAP_TIMEOUT = 4e3;
-  var JIANBIN_SEARCH_TIMEOUT = 5e3;
-  var JIANBIN_SIGN_TTL_SECONDS = 1700;
-  var JIANBIN_EXPIRY_MARGIN = 6e4;
-  var JIANBIN_COOKIE_TTL = 11 * 60 * 6e4 + 55 * 6e4;
-  var JIANBIN_COOKIE_PATTERN = /document\.cookie\s*=\s*["']mk_visit=([A-Za-z0-9_-]+);/;
-  var JIANBIN_BOOTSTRAP_FAILED_ERROR = "JIANBIN_BOOTSTRAP_FAILED";
-  var JIANBIN_FORBIDDEN_ERROR = "JIANBIN_FORBIDDEN";
-  var JIANBIN_RATE_LIMITED_ERROR = "JIANBIN_RATE_LIMITED";
-  var JIANBIN_NETWORK_ERROR = "JIANBIN_NETWORK_ERROR";
-  var JIANBIN_INVALID_RESPONSE_ERROR = "JIANBIN_INVALID_RESPONSE";
-  var JIANBIN_INVALID_CANDIDATE_ERROR = "JIANBIN_INVALID_CANDIDATE";
-  var JIANBIN_DELIVERY_UNUSABLE_ERROR = "JIANBIN_DELIVERY_UNUSABLE";
-  var JIANBIN_BUDGET_EXHAUSTED_ERROR = "JIANBIN_BUDGET_EXHAUSTED";
-  var JIANBIN_NOT_FOUND_ERROR = "JIANBIN_NOT_FOUND";
-  var JIANBIN_ATTEMPTED_NOTE = "\uFF08\u714E\u997C\u514D\u8D39\u6E90\u5DF2\u5C1D\u8BD5\uFF0C\u672A\u8FD4\u56DE\u53EF\u64AD\u653E\u5730\u5740\uFF09";
-  var JIANBIN_API_TYPES = {
-    netease: "wy",
-    qq: "qq",
-    kugou: "kg",
-    kuwo: "kw"
-  };
-  var JIANBIN_POLICIES = {
-    wy: {
-      name: "\u714E\u997C\xB7\u7F51\u6613\u4E91",
-      searchType: "netease",
-      idPattern: /^\d+$/,
-      crossTypes: ["kuwo", "qq", "kugou"]
-    },
-    tx: {
-      name: "\u714E\u997C\xB7QQ \u97F3\u4E50",
-      searchType: "qq",
-      idPattern: /^[A-Za-z0-9]{8,20}$/,
-      crossTypes: ["kuwo", "netease", "kugou"]
-    },
-    kg: {
-      name: "\u714E\u997C\xB7\u9177\u72D7",
-      searchType: "kugou",
-      idPattern: /^[0-9A-Fa-f]{32}$/,
-      crossTypes: ["kuwo", "netease", "qq"]
-    }
-  };
   var createSearchId = () => String(
     BigInt(Math.floor(Math.random() * 20) + 1) * 18014398509481984n + BigInt(Math.floor(Math.random() * 4194305)) * 4294967296n + BigInt(Date.now() % 864e5)
   );
   var TRACK_UNAVAILABLE_TTL = CACHE_TTL;
   var DELIVERY_UNUSABLE_ERROR = "CHKSZ_DELIVERY_UNUSABLE";
-  var PROBE_TIMEOUT = 4e3;
-  var PROBE_RANGE = "bytes=0-3";
-  var UNREACHABLE_PROBE_CODES = /* @__PURE__ */ new Set([
-    REQUEST_TIMEOUT_ERROR,
-    "PLUGIN_REQUEST_TIMEOUT",
-    "PLUGIN_NETWORK_ERROR",
-    "REQUEST_TIMEOUT",
-    "ETIMEDOUT",
-    "ESOCKETTIMEDOUT",
-    "ENOTFOUND",
-    "ECONNREFUSED",
-    "ECONNRESET",
-    "EAI_AGAIN"
-  ]);
   var QUALITY_NAMES = ["lq", "sq", "hq", "lossless", "hi-res"];
   var MASTER_TIER_LEVELS = /* @__PURE__ */ new Set(["jymaster", "jyeffect", "sky"]);
   var NATIVE_QUALITY_LEVELS = {
@@ -175,7 +1126,10 @@
     },
     tx: {
       name: "ChKSz QQ \u97F3\u4E50",
-      identity: { idParameter: "mid", idFields: ["songmid", "mid", "id", "songId"] },
+      identity: {
+        idParameter: "mid",
+        idFields: ["songmid", "mid", "id", "songId"]
+      },
       playback: {
         endpoint: "/api/qq_music",
         qualityParameter: "size",
@@ -254,7 +1208,10 @@
           }
           const list = body?.request?.data?.body?.item_song;
           if (!Array.isArray(list)) {
-            throw pluginError(DIRECT_SEARCH_ERROR, "QQ \u97F3\u4E50\u516C\u5F00\u641C\u7D22\u8FD4\u56DE\u7684\u6B4C\u66F2\u5217\u8868\u7ED3\u6784\u65E0\u6548\u3002");
+            throw pluginError(
+              DIRECT_SEARCH_ERROR,
+              "QQ \u97F3\u4E50\u516C\u5F00\u641C\u7D22\u8FD4\u56DE\u7684\u6B4C\u66F2\u5217\u8868\u7ED3\u6784\u65E0\u6548\u3002"
+            );
           }
           return list.slice(0, SEARCH_RESULT_LIMIT).map((item) => ({
             // title retains Live/Remix markers; the bare name must not bypass version checks.
@@ -300,39 +1257,6 @@
       }
     }
   };
-  var isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
-  var pluginError = (code, message) => {
-    const error = new Error(message);
-    error.code = code;
-    return error;
-  };
-  var getMusicId = (source, musicInfo) => {
-    if (!isRecord(musicInfo)) {
-      throw pluginError("CHKSZ_TRACK_INVALID", "SPlayer \u672A\u63D0\u4F9B\u6709\u6548\u7684\u6B4C\u66F2\u4FE1\u606F\u3002");
-    }
-    const fields = getSourcePolicy(source).identity.idFields ?? [];
-    for (const key of fields) {
-      const value = musicInfo[key];
-      if (typeof value === "string" && value.trim()) return value.trim();
-      if (typeof value === "number" && Number.isFinite(value))
-        return String(value);
-    }
-    throw pluginError("CHKSZ_TRACK_INVALID", "\u6B4C\u66F2\u7F3A\u5C11\u5E73\u53F0 ID\uFF0C\u65E0\u6CD5\u8BF7\u6C42 ChKSz\u3002");
-  };
-  var textOrEmpty = (value) => typeof value === "string" ? value.trim() : "";
-  var ARTIST_SEPARATOR = /[/、,，&]/;
-  var TITLE_BRACKET_PATTERN = /[（(\[【][^）)\]】]{0,40}[）)\]】]/g;
-  var TITLE_TRAILING_VARIANT_PATTERN = /[\s\-–—_]+(?:live|remaster(?:ed)?|version|ver\.?|instrumental|inst\.?|off\s*vocal|伴奏|现场|演唱会).*$/i;
-  var stripTitleVariant = (value) => {
-    const original = textOrEmpty(value);
-    const stripped = original.replace(TITLE_BRACKET_PATTERN, " ").replace(TITLE_TRAILING_VARIANT_PATTERN, "").replace(/\s+/g, " ").trim();
-    return stripped || original;
-  };
-  var getTrackDescriptor = (musicInfo) => ({
-    name: textOrEmpty(musicInfo?.name),
-    singer: textOrEmpty(musicInfo?.singer),
-    interval: textOrEmpty(musicInfo?.interval)
-  });
   var getSourcePolicy = (source) => {
     const policy = SOURCE_POLICIES[source];
     if (!policy) {
@@ -356,729 +1280,56 @@
       }
     };
   };
-  var normaliseText = (value) => String(value ?? "").toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, "");
-  var splitArtists = (value) => String(value ?? "").split(ARTIST_SEPARATOR).map(normaliseText).filter(Boolean);
-  var exactlyEqual = (a, b) => Boolean(a) && Boolean(b) && a === b;
-  var parseDurationSeconds = (value) => {
-    if (typeof value === "number") {
-      if (!Number.isFinite(value) || value <= 0) return 0;
-      return value >= 36e3 ? value / 1e3 : value;
-    }
-    const text = textOrEmpty(value);
-    const clock = /^(\d{1,3}):(\d{2})$/.exec(text);
-    if (clock) return Number(clock[1]) * 60 + Number(clock[2]);
-    return parseDurationSeconds(Number(text));
-  };
-  var isVariantFallback = (wantedTitle, candidateTitle) => {
-    const wanted = textOrEmpty(wantedTitle);
-    const candidate = textOrEmpty(candidateTitle);
-    const wantedBase = stripTitleVariant(wanted);
-    const candidateBase = stripTitleVariant(candidate);
-    if (normaliseText(wantedBase) === normaliseText(wanted)) return false;
-    if (normaliseText(candidateBase) !== normaliseText(candidate)) return false;
-    return exactlyEqual(normaliseText(wantedBase), normaliseText(candidateBase));
-  };
-  var matchScore = (track, candidate, {
-    requireSinger = false,
-    requireDuration = false,
-    requireDurationForRelaxed = false
-  } = {}) => {
-    if (!isRecord(candidate)) return 0;
-    const wantedName = normaliseText(track.name);
-    const candidateName = normaliseText(candidate.name);
-    const exact = exactlyEqual(wantedName, candidateName);
-    const relaxed = !exact && isVariantFallback(track.name, candidate.name);
-    if (!exact && !relaxed) return 0;
-    const wantedArtists = splitArtists(track.singer);
-    const candidateArtists = splitArtists(candidate.singer);
-    if (requireSinger && !wantedArtists.length) return 0;
-    if (wantedArtists.length && (!candidateArtists.length || !wantedArtists.some(
-      (artist) => candidateArtists.some((other) => exactlyEqual(artist, other))
-    ))) {
-      return 0;
-    }
-    const wantedSeconds = parseDurationSeconds(track.interval);
-    const candidateSeconds = parseDurationSeconds(
-      candidate.interval ?? candidate.duration
-    );
-    if (requireDuration && wantedSeconds && !candidateSeconds) return 0;
-    if (requireDurationForRelaxed && relaxed && wantedSeconds && !candidateSeconds) return 0;
-    if (wantedSeconds && candidateSeconds && Math.abs(wantedSeconds - candidateSeconds) > DURATION_TOLERANCE_SECONDS) {
-      return 0;
-    }
-    return exact ? 2 : 1;
-  };
-  var buildSearchKeyword = (track) => {
-    const primaryArtist = track.singer.split(ARTIST_SEPARATOR)[0].trim();
-    const title = stripTitleVariant(track.name).slice(0, SEARCH_KEYWORD_MAX_LENGTH).trim();
-    const keyword = [title, primaryArtist].filter(Boolean).join(" ");
-    return keyword.length > SEARCH_KEYWORD_MAX_LENGTH ? title : keyword;
-  };
-  var createTrackMatcher = () => ({
-    descriptor: getTrackDescriptor,
-    keyword: buildSearchKeyword,
-    stripTitleVariant,
-    score: matchScore
-  });
-  var trackMatcher = createTrackMatcher();
-  var enabledSetting = (key, fallback) => {
-    const value = splayer.getSetting(key);
-    return value === void 0 || value === null || value === "" ? fallback : value === true;
-  };
-  var getApiKey = () => {
-    const value = splayer.getSetting(API_KEY_SETTING);
-    const apiKey = typeof value === "string" ? value.trim() : "";
-    if (!apiKey) {
-      throw pluginError(
-        "CHKSZ_CONFIG_MISSING",
-        "\u672A\u914D\u7F6E ChKSz API Key\uFF1A\u8BF7\u6253\u5F00 \u8BBE\u7F6E \u2192 \u63D2\u4EF6\u7BA1\u7406 \u2192 ChKSz \u97F3\u6E90 \u2192 \u914D\u7F6E\u3002"
-      );
-    }
-    if (!/^chksz_[A-Za-z0-9._~-]+$/.test(apiKey)) {
-      throw pluginError(
-        "CHKSZ_CONFIG_INVALID",
-        "ChKSz API Key \u683C\u5F0F\u65E0\u6548\uFF1AKey \u5E94\u4EE5 chksz_ \u5F00\u5934\uFF0C\u5E76\u53EA\u5305\u542B URL \u5B89\u5168\u5B57\u7B26\u3002"
-      );
-    }
-    return apiKey;
-  };
-  var session;
-  var getSession = () => {
-    const apiKey = getApiKey();
-    const config = {
-      smartCache: enabledSetting("smartCache", true),
-      economyMode: enabledSetting("economyMode", false),
-      metadataFallback: enabledSetting("metadataFallback", true),
-      crossPlatformFallback: enabledSetting(CROSS_PLATFORM_SETTING, true),
-      jianbinFallback: enabledSetting(JIANBIN_SETTING, false),
-      directSearchFallback: enabledSetting(DIRECT_SEARCH_SETTING, true),
-      playableFirst: enabledSetting("playableFirst", false),
-      verifyDelivery: enabledSetting("verifyDelivery", true)
+  var buildActionRequest = (source, action, id) => {
+    const policy = getSourcePolicy(source);
+    const actionPolicy = policy.actions[action];
+    const params = {
+      [policy.identity.idParameter]: id,
+      ...actionPolicy.params
     };
-    const signature = JSON.stringify([apiKey, config]);
-    if (session?.signature !== signature) {
-      session = {
-        apiKey,
-        config,
-        signature,
-        responses: /* @__PURE__ */ new Map(),
-        metadata: /* @__PURE__ */ new Map(),
-        actions: /* @__PURE__ */ new Map(),
-        pending: /* @__PURE__ */ new Map(),
-        actionPending: /* @__PURE__ */ new Map(),
-        channelCooldowns: /* @__PURE__ */ new Map(),
-        unavailableTracks: /* @__PURE__ */ new Map(),
-        probes: /* @__PURE__ */ new Map(),
-        searchFailures: /* @__PURE__ */ new Map(),
-        searchCooldowns: /* @__PURE__ */ new Map(),
-        directSearchCooldowns: /* @__PURE__ */ new Map(),
-        rateLimitUntil: 0,
-        fallback: Object.fromEntries(
-          fallbackProviders.map((provider) => [provider.id, provider.createState()])
-        )
-      };
-    }
-    return session;
-  };
-  var assertCurrentSession = (state) => {
-    if (state !== getSession()) {
-      throw pluginError("CHKSZ_CONFIG_CHANGED", "ChKSz \u914D\u7F6E\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u64AD\u653E\u3002");
-    }
-  };
-  var readCache = (map, key) => {
-    const entry = map.get(key);
-    if (!entry) return void 0;
-    if (entry.until <= Date.now()) {
-      map.delete(key);
-      return void 0;
-    }
-    return entry.value;
-  };
-  var writeCache = (map, key, value, until) => {
-    if (until <= Date.now()) return;
-    map.delete(key);
-    while (map.size >= CACHE_LIMIT) map.delete(map.keys().next().value);
-    map.set(key, { value, until });
-  };
-  var remainingSeconds = (until) => Math.max(0, Math.ceil((Number(until) - Date.now()) / 1e3));
-  var coolingDown = (map, source) => {
-    const until = map.get(source);
-    if (!until) return 0;
-    const remaining = remainingSeconds(until);
-    if (remaining <= 0) {
-      map.delete(source);
-      return 0;
-    }
-    return remaining;
-  };
-  var coolingDownChannel = (state, source) => coolingDown(state.channelCooldowns, source);
-  var cooldownMillis = (error, fallback) => {
-    const retryAfter = Number(error?.retryAfterSeconds);
-    return Number.isFinite(retryAfter) && retryAfter > 0 ? Math.min(retryAfter * 1e3, MAX_CHANNEL_COOLDOWN) : fallback;
-  };
-  var isCrossPlatformLimitError = (error) => error?.code === CROSS_PLATFORM_LIMIT_ERROR;
-  var isResolutionTimeoutError = (error) => error?.code === RESOLUTION_TIMEOUT_ERROR;
-  var isRequestTimeoutError = (error) => error?.code === REQUEST_TIMEOUT_ERROR;
-  var isHostRequestTimeoutError = (error) => ["PLUGIN_REQUEST_TIMEOUT", "REQUEST_TIMEOUT", "ETIMEDOUT", "ESOCKETTIMEDOUT"].includes(
-    String(error?.code)
-  ) || error?.name === "TimeoutError";
-  var isHostCancellationError = (error) => ["PLUGIN_CANCELLED", "PLUGIN_ABORTED", "ABORT_ERR", "ERR_ABORTED"].includes(
-    String(error?.code)
-  ) || error?.name === "AbortError";
-  var isAccountError = (error) => /^CHKSZ_(CONFIG_|RATE_LIMITED$|HTTP_(401|402|403|429)$)/.test(String(error?.code));
-  var redactSensitiveData = (value) => String(value ?? "").replace(/([?&]apikey=)[^&\s]+/gi, "$1[REDACTED]").replace(/chksz_[A-Za-z0-9._~-]+/gi, "chksz_[REDACTED]");
-  var getHeader = (headers, name) => {
-    if (!isRecord(headers)) return "";
-    const wanted = name.toLowerCase();
-    for (const [key, value] of Object.entries(headers)) {
-      if (key.toLowerCase() === wanted && typeof value === "string")
-        return value;
-    }
-    return "";
-  };
-  var parseRetryAfterSeconds = (value) => {
-    const text = textOrEmpty(value);
-    const numeric = /^\d+(?:\.\d+)?$/.test(text);
-    const httpDate = RETRY_AFTER_HTTP_DATE_PATTERNS.some((pattern) => pattern.test(text));
-    const seconds = numeric ? Number(text) : httpDate ? (Date.parse(text) - Date.now()) / 1e3 : NaN;
-    return Number.isFinite(seconds) && seconds > 0 ? Math.min(seconds, MAX_CHANNEL_COOLDOWN / 1e3) : 0;
-  };
-  var requestWithTimeout = async (url, options, timeoutCode = REQUEST_TIMEOUT_ERROR) => {
-    const timeout = Number(options?.timeout) > 0 ? Number(options.timeout) : REQUEST_TIMEOUT;
-    let timer;
-    try {
-      return await Promise.race([
-        Promise.resolve().then(() => splayer.request(url, options)),
-        new Promise((_, reject) => {
-          timer = setTimeout(() => {
-            reject(
-              pluginError(
-                timeoutCode,
-                timeoutCode === RESOLUTION_TIMEOUT_ERROR ? "SPlayer \u64AD\u653E\u5730\u5740\u89E3\u6790\u5DF2\u8FBE\u5230\u65F6\u95F4\u4E0A\u9650\u3002" : timeoutCode === CROSS_PLATFORM_LIMIT_ERROR ? "ChKSz \u8DE8\u5E73\u53F0\u515C\u5E95\u5DF2\u8FBE\u5230\u8BF7\u6C42\u6216\u65F6\u95F4\u4E0A\u9650\u3002" : `ChKSz \u8BF7\u6C42\u8D85\u8FC7 ${timeout} \u6BEB\u79D2\u3002`
-              )
-            );
-          }, timeout);
-        })
-      ]);
-    } finally {
-      if (timer !== void 0) clearTimeout(timer);
-    }
-  };
-  var parseLooseJson = (body) => {
-    if (isRecord(body)) return body;
-    if (typeof body !== "string") return void 0;
-    const text = body.trim().replace(/^[\w$.]+\s*\(/, "").replace(/\)\s*;?\s*$/, "");
-    try {
-      const parsed = JSON.parse(text);
-      return isRecord(parsed) ? parsed : void 0;
-    } catch {
-      return void 0;
-    }
-  };
-  var isProbeBodyEmpty = (body) => {
-    if (body === void 0 || body === null || body === "") return true;
-    if (typeof body === "string") return body.length === 0;
-    if (typeof body.byteLength === "number") return body.byteLength === 0;
-    if (typeof body.length === "number") return body.length === 0;
-    return false;
-  };
-  var probeDelivery = async (url, state, deadline, { strict = false } = {}) => {
-    const cached = readCache(state.probes, url);
-    if (cached !== void 0) return cached;
-    const remaining = Number.isFinite(deadline) ? deadline - Date.now() : Infinity;
-    if (remaining <= 0) return "";
-    let response;
-    try {
-      response = await requestWithTimeout(url, {
-        method: "GET",
-        headers: { Range: PROBE_RANGE },
-        responseType: "arraybuffer",
-        timeout: Math.max(1, Math.min(PROBE_TIMEOUT, remaining))
-      });
-    } catch (error) {
-      if (isHostCancellationError(error)) throw error;
-      if (!UNREACHABLE_PROBE_CODES.has(String(error?.code))) {
-        splayer.log.debug(
-          `ChKSz \u4EA4\u4ED8\u4F53\u68C0\u65E0\u6CD5\u5224\u5B9A\uFF0C\u6309\u53EF\u7528\u5904\u7406\uFF1A${redactSensitiveData(error?.message ?? error)}`
-        );
-        return "";
-      }
-      const reason = `\u5730\u5740\u6253\u4E0D\u5F00\uFF08${redactSensitiveData(error?.message ?? error)}\uFF09`;
-      writeCache(state.probes, url, reason, Date.now() + CACHE_TTL);
-      return reason;
-    }
-    const status = Number(response?.status) || 0;
-    if (status < 200 || status >= 300) {
-      const reason = `\u5730\u5740\u8FD4\u56DE HTTP ${status}`;
-      writeCache(state.probes, url, reason, Date.now() + CACHE_TTL);
-      return reason;
-    }
-    if (strict) {
-      const contentType = getHeader(response?.headers, "content-type");
-      if (/^text\//i.test(contentType)) {
-        const reason = `\u5730\u5740\u8FD4\u56DE\u7684\u662F\u7F51\u9875\uFF08Content-Type ${redactSensitiveData(contentType)}\uFF09`;
-        writeCache(state.probes, url, reason, Date.now() + CACHE_TTL);
-        return reason;
-      }
-      if (isProbeBodyEmpty(response?.body)) {
-        const reason = "\u5730\u5740\u6CA1\u6709\u8FD4\u56DE\u4EFB\u4F55\u6570\u636E";
-        writeCache(state.probes, url, reason, Date.now() + CACHE_TTL);
-        return reason;
-      }
-    }
-    writeCache(state.probes, url, "", Date.now() + CACHE_TTL);
-    return "";
-  };
-  var createJianbinState = () => ({ cookie: null, cookiePending: null });
-  var jianbinState = (state) => state.fallback[JIANBIN_CHANNEL_KEY] ??= createJianbinState();
-  var jianbinCacheId = (searchType, songid) => `${JIANBIN_CACHE_VERSION}:${searchType}:${songid}`;
-  var readJianbinCached = (state, searchType, songid) => state.config.smartCache ? readCache(state.responses, jianbinCacheId(searchType, songid)) : void 0;
-  var writeJianbinCached = (state, searchType, songid, resolution) => {
-    if (!state.config.smartCache) return;
-    writeCache(
-      state.responses,
-      jianbinCacheId(searchType, songid),
-      resolution,
-      Math.min(resolution.expire - URL_EXPIRY_MARGIN, Date.now() + CACHE_TTL)
-    );
-  };
-  var isJianbinBudgetError = (error) => error?.code === JIANBIN_BUDGET_EXHAUSTED_ERROR;
-  var isJianbinForbidden = (error) => error?.code === "JIANBIN_HTTP_403" || Number(error?.status) === 403;
-  var isJianbinServiceError = (error) => {
-    const code = String(error?.code ?? "");
-    if (code === JIANBIN_BOOTSTRAP_FAILED_ERROR || code === JIANBIN_FORBIDDEN_ERROR || code === JIANBIN_NETWORK_ERROR || code === JIANBIN_INVALID_RESPONSE_ERROR) {
-      return true;
-    }
-    const status = Number(/^JIANBIN_HTTP_(\d+)$/.exec(code)?.[1] ?? error?.status ?? 0);
-    return status === 429 || status >= 500;
-  };
-  var isFallbackTermination = (error) => isHostCancellationError(error) || isResolutionTimeoutError(error) || isCrossPlatformLimitError(error) || isAccountError(error);
-  var noteJianbinFailure = (state, error) => {
-    if (!isJianbinServiceError(error)) return;
-    const duration = cooldownMillis(error, Number(error?.status) === 429 ? 6e4 : CHANNEL_COOLDOWN);
-    state.channelCooldowns.set(JIANBIN_CHANNEL_KEY, Math.max(
-      state.channelCooldowns.get(JIANBIN_CHANNEL_KEY) ?? 0,
-      Date.now() + duration
-    ));
-  };
-  var classifyJianbinError = (error) => isFallbackTermination(error) ? "terminal" : "service";
-  var appendJianbinNote = (error, ctx) => {
-    if (!ctx?.attempted) return error;
-    const wrapped = pluginError(error?.code, `${error?.message ?? error}${JIANBIN_ATTEMPTED_NOTE}`);
-    if (error?.status !== void 0) wrapped.status = error.status;
-    if (error?.retryAfterSeconds !== void 0) wrapped.retryAfterSeconds = error.retryAfterSeconds;
-    return wrapped;
-  };
-  var spendJianbin = (ctx) => {
-    if (Date.now() >= ctx.deadline) {
-      throw pluginError(RESOLUTION_TIMEOUT_ERROR, "SPlayer \u64AD\u653E\u5730\u5740\u89E3\u6790\u5DF2\u8FBE\u5230\u65F6\u95F4\u4E0A\u9650\u3002");
-    }
-    if (ctx.budget.remaining <= 0 || Date.now() >= ctx.budget.deadline || Date.now() >= ctx.stageDeadline) {
-      throw pluginError(
-        JIANBIN_BUDGET_EXHAUSTED_ERROR,
-        "\u714E\u997C\u514D\u8D39\u6E90\u515C\u5E95\u5DF2\u8FBE\u5230\u8BF7\u6C42\u6216\u65F6\u95F4\u4E0A\u9650\u3002"
-      );
-    }
-    ctx.budget.remaining -= 1;
-  };
-  var jianbinTimeout = (stepTimeout, ctx) => {
-    const remaining = Math.min(
-      ctx.stageDeadline - Date.now(),
-      ctx.deadline - Date.now(),
-      ctx.budget.deadline - Date.now()
-    );
-    return Math.max(1, Math.min(stepTimeout, remaining));
-  };
-  var throwJianbinFailure = (code, error, timeout) => {
-    if (isHostCancellationError(error)) {
-      const hostCode = typeof error?.code === "string" && error.code ? error.code : "PLUGIN_CANCELLED";
-      throw pluginError(hostCode, redactSensitiveData(error?.message ?? "SPlayer \u5DF2\u53D6\u6D88\u8BF7\u6C42\u3002"));
-    }
-    if (isResolutionTimeoutError(error) || isCrossPlatformLimitError(error)) throw error;
-    if (isHostRequestTimeoutError(error) || isRequestTimeoutError(error)) {
-      throw pluginError(code, `\u714E\u997C\u8BF7\u6C42\u8D85\u65F6\uFF08${timeout} \u6BEB\u79D2\uFF09\u3002`);
-    }
-    throw pluginError(code, `\u714E\u997C\u8BF7\u6C42\u5931\u8D25\uFF1A${redactSensitiveData(error?.message ?? error)}`);
-  };
-  var jianbinHttpError = (response, { bootstrap = false } = {}) => {
-    const status = Number(response?.status) || 0;
-    const error = pluginError(
-      bootstrap ? JIANBIN_BOOTSTRAP_FAILED_ERROR : `JIANBIN_HTTP_${status || "ERROR"}`,
-      bootstrap ? `\u714E\u997C\u9996\u9875\u8FD4\u56DE HTTP ${status}\uFF0C\u65E0\u6CD5\u83B7\u53D6 mk_visit\u3002` : `\u714E\u997C\u8BF7\u6C42\u5931\u8D25\uFF08HTTP ${status}\uFF09\u3002`
-    );
-    error.status = status;
-    const seconds = parseRetryAfterSeconds(getHeader(response?.headers, "retry-after"));
-    if (seconds > 0) error.retryAfterSeconds = seconds;
-    return error;
-  };
-  var waitForJianbinCookie = async (pending, ctx) => {
-    const timeout = jianbinTimeout(JIANBIN_BOOTSTRAP_TIMEOUT, ctx);
-    let timer;
-    try {
-      return await Promise.race([
-        pending,
-        new Promise((_, reject) => {
-          timer = setTimeout(() => {
-            reject(Date.now() >= ctx.deadline ? pluginError(RESOLUTION_TIMEOUT_ERROR, "SPlayer \u64AD\u653E\u5730\u5740\u89E3\u6790\u5DF2\u8FBE\u5230\u65F6\u95F4\u4E0A\u9650\u3002") : pluginError(JIANBIN_BUDGET_EXHAUSTED_ERROR, "\u714E\u997C\u514D\u8D39\u6E90\u515C\u5E95\u5DF2\u8FBE\u5230\u8BF7\u6C42\u6216\u65F6\u95F4\u4E0A\u9650\u3002"));
-          }, timeout);
-        })
-      ]);
-    } finally {
-      if (timer !== void 0) clearTimeout(timer);
-    }
-  };
-  var bootstrapJianbinCookie = async (state, ctx) => {
-    assertCurrentSession(state);
-    const jianbin = jianbinState(state);
-    if (jianbin.cookie && jianbin.cookie.until > Date.now()) {
-      return jianbin.cookie.value;
-    }
-    spendJianbin(ctx);
-    const initiated = !jianbin.cookiePending;
-    if (initiated) {
-      const pending = (async () => {
-        assertCurrentSession(state);
-        let response;
-        try {
-          response = await requestWithTimeout(JIANBIN_BASE_URL, {
-            method: "GET",
-            headers: { Referer: JIANBIN_BASE_URL, "User-Agent": JIANBIN_USER_AGENT },
-            responseType: "text",
-            timeout: JIANBIN_BOOTSTRAP_TIMEOUT
-          });
-        } catch (error) {
-          throwJianbinFailure(JIANBIN_BOOTSTRAP_FAILED_ERROR, error, JIANBIN_BOOTSTRAP_TIMEOUT);
-        }
-        assertCurrentSession(state);
-        const status = Number(response?.status) || 0;
-        if (status < 200 || status >= 300) throw jianbinHttpError(response, { bootstrap: true });
-        const text = typeof response?.body === "string" ? response.body : "";
-        const match = JIANBIN_COOKIE_PATTERN.exec(text);
-        if (!match) {
-          throw pluginError(
-            JIANBIN_BOOTSTRAP_FAILED_ERROR,
-            "\u714E\u997C\u9996\u9875\u6CA1\u6709\u8FD4\u56DE mk_visit Cookie\u3002"
-          );
-        }
-        jianbin.cookie = { value: match[1], until: Date.now() + JIANBIN_COOKIE_TTL };
-        return match[1];
-      })().finally(() => {
-        if (jianbin.cookiePending === pending) jianbin.cookiePending = null;
-      });
-      jianbin.cookiePending = pending;
-    }
-    try {
-      const cookie = await waitForJianbinCookie(jianbin.cookiePending, ctx);
-      assertCurrentSession(state);
-      return cookie;
-    } catch (error) {
-      if (!initiated && isHostCancellationError(error)) return bootstrapJianbinCookie(state, ctx);
-      throw error;
-    }
-  };
-  var jianbinResponseBody = (response) => {
-    const status = Number(response?.status) || 0;
-    if (status < 200 || status >= 300) {
-      throw jianbinHttpError(response);
-    }
-    const body = parseLooseJson(response?.body);
-    if (!isRecord(body)) {
-      throw pluginError(JIANBIN_INVALID_RESPONSE_ERROR, "\u714E\u997C\u8FD4\u56DE\u7684\u4E0D\u662F\u6709\u6548 JSON \u5BF9\u8C61\u3002");
-    }
-    const code = Number(body.code);
-    if (code === 403) {
-      const error = pluginError("JIANBIN_HTTP_403", "\u714E\u997C\u62D2\u7EDD\u8BBF\u95EE\uFF08403\uFF09\u3002");
-      error.status = 403;
-      throw error;
-    }
-    if (code === 404) {
-      throw pluginError(JIANBIN_NOT_FOUND_ERROR, "\u714E\u997C\u6CA1\u6709\u627E\u5230\u76F8\u5173\u4FE1\u606F\u3002");
-    }
-    if (code !== 200) {
-      throw pluginError(
-        JIANBIN_INVALID_RESPONSE_ERROR,
-        `\u714E\u997C\u8FD4\u56DE\u9519\u8BEF\u7801 ${Number.isFinite(code) ? code : "invalid"}\u3002`
-      );
-    }
-    return body;
-  };
-  var jianbinRequest = async (body, state, ctx, kind) => {
-    assertCurrentSession(state);
-    const cookie = await bootstrapJianbinCookie(state, ctx);
-    assertCurrentSession(state);
-    spendJianbin(ctx);
-    const stepTimeout = kind === "bootstrap" ? JIANBIN_BOOTSTRAP_TIMEOUT : JIANBIN_SEARCH_TIMEOUT;
-    const timeout = jianbinTimeout(stepTimeout, ctx);
-    let response;
-    try {
-      response = await requestWithTimeout(JIANBIN_BASE_URL, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-          Referer: JIANBIN_BASE_URL,
-          "User-Agent": JIANBIN_USER_AGENT,
-          // 站点仅对 XHR 形态的 POST 返回 JSON；缺少该头时返回 200 HTML。
-          "X-Requested-With": "XMLHttpRequest",
-          Cookie: `mk_visit=${cookie}`
-        },
-        body,
-        responseType: "json",
-        timeout
-      });
-    } catch (error) {
-      throwJianbinFailure(JIANBIN_NETWORK_ERROR, error, timeout);
-    }
-    assertCurrentSession(state);
-    try {
-      return jianbinResponseBody(response);
-    } catch (error) {
-      if (isJianbinForbidden(error)) error.jianbinCookie = cookie;
-      throw error;
-    }
-  };
-  var jianbinCandidates = (body) => {
-    const list = body?.data;
-    if (!Array.isArray(list)) {
-      throw pluginError(JIANBIN_INVALID_RESPONSE_ERROR, "\u714E\u997C\u8FD4\u56DE\u7684\u6B4C\u66F2\u5217\u8868\u7ED3\u6784\u65E0\u6548\u3002");
-    }
-    return list.filter(isRecord).map((item) => ({
-      name: textOrEmpty(item.name),
-      singer: textOrEmpty(item.artist),
-      songid: typeof item.songid === "string" ? textOrEmpty(item.songid) : typeof item.songid === "number" && Number.isFinite(item.songid) ? String(item.songid) : "",
-      url: textOrEmpty(item.url)
-    })).filter((item) => item.name && item.songid && item.url);
-  };
-  var jianbinSearchByType = async (type, filter, input, state, ctx) => {
-    const body = `input=${encodeURIComponent(input)}&filter=${filter}&type=${type}&page=1`;
-    try {
-      return jianbinCandidates(await jianbinRequest(body, state, ctx, "search"));
-    } catch (error) {
-      if (error?.code === JIANBIN_NOT_FOUND_ERROR) {
-        splayer.log.debug(`\u714E\u997C\u641C\u7D22\u65E0\u7ED3\u679C\uFF1A${type} ${filter} ${input}`);
-        return [];
-      }
-      if (!isJianbinForbidden(error)) throw error;
-      if (ctx.forbiddenRetried) {
-        throw pluginError(
-          JIANBIN_FORBIDDEN_ERROR,
-          "\u714E\u997C\u62D2\u7EDD\u8BBF\u95EE\uFF08HTTP 403\uFF09\uFF0C\u5237\u65B0 mk_visit \u4E00\u6B21\u540E\u4ECD\u88AB\u62D2\u7EDD\u3002"
-        );
-      }
-      ctx.forbiddenRetried = true;
-      const jianbin = jianbinState(state);
-      if (jianbin.cookie?.value === error.jianbinCookie) jianbin.cookie = null;
-      try {
-        return jianbinCandidates(await jianbinRequest(body, state, ctx, "search"));
-      } catch (retryError) {
-        if (!isJianbinForbidden(retryError)) throw retryError;
-        throw pluginError(
-          JIANBIN_FORBIDDEN_ERROR,
-          "\u714E\u997C\u62D2\u7EDD\u8BBF\u95EE\uFF08HTTP 403\uFF09\uFF0C\u5237\u65B0 mk_visit \u4E00\u6B21\u540E\u4ECD\u88AB\u62D2\u7EDD\u3002"
-        );
-      }
-    }
-  };
-  var jianbinLookupById = async (searchType, id, state, ctx) => {
-    const candidates = await jianbinSearchByType(searchType, "id", id, state, ctx);
-    const hits = candidates.filter((candidate) => candidate.songid === id && candidate.name);
-    if (!hits.length) {
-      splayer.log.warn(`\u714E\u997C ID \u76F4\u67E5\u6CA1\u6709\u8FD4\u56DE ${id} \u5BF9\u5E94\u7684\u6B4C\u66F2\u3002`);
-    }
-    return hits;
-  };
-  var jianbinResolveCandidate = (candidate, apiType) => {
-    const raw = textOrEmpty(candidate?.url);
-    let url;
-    try {
-      url = new URL(raw, JIANBIN_BASE_URL);
-    } catch {
-      throw pluginError(JIANBIN_INVALID_CANDIDATE_ERROR, "\u714E\u997C\u8FD4\u56DE\u7684\u64AD\u653E\u5730\u5740\u4E0D\u662F\u6709\u6548 URL\u3002");
-    }
-    const params = url.searchParams;
-    const t = Number(params.get("t"));
-    const valid = url.protocol === "https:" && url.host === "www.jbsou.cn" && url.pathname === "/api.php" && params.get("get") === "url" && params.get("type") === JIANBIN_API_TYPES[apiType] && params.get("id") === candidate.songid && Boolean(params.get("sign")) && Number.isInteger(t) && t > 0;
-    if (!valid) {
-      throw pluginError(
-        JIANBIN_INVALID_CANDIDATE_ERROR,
-        `\u714E\u997C\u8FD4\u56DE\u7684\u64AD\u653E\u5730\u5740\u4E0D\u7B26\u5408\u9884\u671F\uFF08${redactSensitiveData(raw)}\uFF09\u3002`
-      );
+    if (actionPolicy.request === "trackDetails") {
+      params[policy.playback.qualityParameter] = policy.playback.qualityValues.lq;
+      params.type = "json";
     }
     return {
-      url: url.toString(),
-      expire: (t + JIANBIN_SIGN_TTL_SECONDS) * 1e3 - JIANBIN_EXPIRY_MARGIN,
-      quality: "hq"
+      endpoint: actionPolicy.endpoint ?? policy.playback.endpoint,
+      params
     };
   };
-  var jianbinMatchesTrack = async (searchType, track, state, ctx) => {
-    const title = textOrEmpty(track.name).slice(0, SEARCH_KEYWORD_MAX_LENGTH);
-    if (!title || !splitArtists(track.singer).length) return [];
-    const candidates = await jianbinSearchByType(searchType, "name", title, state, ctx);
-    return candidates.filter((candidate) => trackMatcher.score(track, candidate, { requireSinger: true }) === 2);
+  var selectQualityCandidates = (policy, requestedQuality, config = {}) => {
+    const { economyMode = false, playableFirst = true } = config;
+    const logicalQualities = economyMode ? [requestedQuality, "lq"] : policy.playback.qualityFallbacks?.[requestedQuality] ?? [
+      requestedQuality
+    ];
+    const attemptedNativeQualities = /* @__PURE__ */ new Set();
+    const { qualityValues } = policy.playback;
+    const candidates = logicalQualities.flatMap(
+      (candidateQuality) => [
+        qualityValues[candidateQuality],
+        ...economyMode ? [] : policy.playback.qualityAlternatives?.[candidateQuality] ?? []
+      ].map((nativeQuality) => ({ candidateQuality, nativeQuality }))
+    ).filter(({ nativeQuality }) => {
+      if (attemptedNativeQualities.has(nativeQuality)) return false;
+      attemptedNativeQualities.add(nativeQuality);
+      return true;
+    });
+    if (!playableFirst || economyMode) return candidates;
+    return [
+      ...candidates.filter(
+        ({ nativeQuality }) => !MASTER_TIER_LEVELS.has(nativeQuality)
+      ),
+      ...candidates.filter(
+        ({ nativeQuality }) => MASTER_TIER_LEVELS.has(nativeQuality)
+      )
+    ];
   };
-  var resolveJianbinCandidates = async (candidates, searchType, state, ctx) => {
-    const limit = state.config.economyMode ? 1 : CROSS_PLATFORM_MAX_CANDIDATES;
-    let attempted = 0;
-    for (const candidate of candidates) {
-      try {
-        const resolution = jianbinResolveCandidate(candidate, searchType);
-        if (attempted >= limit) break;
-        attempted += 1;
-        const cached = readJianbinCached(state, searchType, candidate.songid);
-        if (cached) {
-          splayer.log.debug(`\u714E\u997C\u590D\u7528\u7F13\u5B58\uFF1A${searchType} ${candidate.songid}`);
-          return { ...cached };
-        }
-        if (state.config.verifyDelivery) {
-          if (readCache(state.probes, resolution.url) === void 0) spendJianbin(ctx);
-          const unusable = await probeDelivery(
-            resolution.url,
-            state,
-            Math.min(ctx.stageDeadline, ctx.deadline),
-            { strict: true }
-          );
-          if (unusable) throw pluginError(JIANBIN_DELIVERY_UNUSABLE_ERROR, unusable);
-        }
-        writeJianbinCached(state, searchType, candidate.songid, resolution);
-        splayer.log.debug(`\u714E\u997C ${searchType} \u547D\u4E2D\u5019\u9009 ${candidate.songid}\u3002`);
-        return resolution;
-      } catch (error) {
-        if (isFallbackTermination(error) || isJianbinBudgetError(error) || isJianbinServiceError(error)) {
-          throw error;
-        }
-        logFallbackCandidateFailure(jianbinProvider, candidate.songid, error);
-      }
-    }
-    return null;
-  };
-  var resolveJianbinSameType = async (policy, track, id, state, ctx) => {
-    ctx.stageDeadline = Math.min(ctx.deadline, Date.now() + JIANBIN_SAME_TYPE_DEADLINE);
-    const { searchType } = policy;
-    if (policy.idPattern.test(String(id))) {
-      const cached = readJianbinCached(state, searchType, String(id));
-      if (cached) {
-        splayer.log.debug(`\u714E\u997C\u590D\u7528\u7F13\u5B58\uFF1A${searchType} ${id}`);
-        return { ...cached };
-      }
-      return resolveJianbinCandidates(
-        await jianbinLookupById(searchType, String(id), state, ctx),
-        searchType,
-        state,
-        ctx
-      );
-    }
-    return resolveJianbinCandidates(
-      await jianbinMatchesTrack(searchType, track, state, ctx),
-      searchType,
-      state,
-      ctx
-    );
-  };
-  var resolveJianbinCrossType = async (policy, track, state, ctx) => {
-    ctx.stageDeadline = Math.min(ctx.deadline, Date.now() + JIANBIN_CROSS_TYPE_DEADLINE);
-    for (const searchType of policy.crossTypes) {
-      const result = await resolveJianbinCandidates(
-        await jianbinMatchesTrack(searchType, track, state, ctx),
-        searchType,
-        state,
-        ctx
-      );
-      if (result) return result;
-    }
-    return null;
-  };
-  var jianbinProvider = {
-    id: JIANBIN_CHANNEL_KEY,
-    name: "\u714E\u997C",
-    stages: ["same", "cross"],
-    enabled(state, task) {
-      if (!state.config.jianbinFallback || !JIANBIN_POLICIES[task.source]) return false;
-      if (task.stage === "same") return true;
-      return Boolean(state.config.crossPlatformFallback) && Boolean(textOrEmpty(task.track?.name));
-    },
-    createState: createJianbinState,
-    async attempt(task, ctx) {
-      const { state } = ctx;
-      const policy = JIANBIN_POLICIES[task.source];
-      const cooldownSeconds = coolingDownChannel(state, JIANBIN_CHANNEL_KEY);
-      if (cooldownSeconds > 0) {
-        const cooldownError = pluginError(
-          JIANBIN_RATE_LIMITED_ERROR,
-          `\u714E\u997C\u514D\u8D39\u6E90\u6545\u969C\u51B7\u5374\u4E2D\uFF08\u8FD8\u5269 ${cooldownSeconds} \u79D2\uFF09\uFF0C\u672A\u53D1\u8D77\u8BF7\u6C42\u3002`
-        );
-        splayer.log.warn(cooldownError.message);
-        return null;
-      }
-      ctx.attempted = true;
-      const result = task.stage === "same" ? await resolveJianbinSameType(policy, task.track, task.id, state, ctx) : await resolveJianbinCrossType(policy, task.track, state, ctx);
-      if (result) {
-        splayer.log.info(
-          `\u300A${textOrEmpty(task.track.name) || task.id}\u300B\u5DF2\u7531\u714E\u997C\u514D\u8D39\u6E90\u89E3\u6790\uFF08\u6765\u6E90 ${task.source}\uFF09\uFF0C\u4EA4\u4ED8\u97F3\u8D28 ${result.quality}\u3002`
-        );
-      }
-      return result;
-    },
-    classify: classifyJianbinError,
-    noteFailure: noteJianbinFailure
-  };
-  var fallbackProviders = [jianbinProvider];
-  var createFallbackContext = (state, deadline) => ({
-    state,
-    deadline,
-    stageDeadline: deadline,
-    budget: {
-      remaining: state.config.economyMode ? 3 : JIANBIN_REQUEST_BUDGET,
-      deadline
-    },
-    forbiddenRetried: false,
-    attempted: false
-  });
-  var logFallbackCandidateFailure = (provider, candidateId, error) => splayer.log.warn(
-    `${provider.name}\u5019\u9009\uFF08${candidateId}\uFF09\u4E0D\u53EF\u7528\uFF1A${redactSensitiveData(error?.message ?? error)}`
-  );
-  var runFallbackStage = async (stage, task, ctx) => {
-    for (const provider of fallbackProviders) {
-      if (!provider.stages.includes(stage)) continue;
-      const providerTask = { stage, ...task };
-      if (!provider.enabled(ctx.state, providerTask)) continue;
-      try {
-        const result = await provider.attempt(providerTask, ctx);
-        if (result) return result;
-      } catch (error) {
-        const kind = provider.classify(error);
-        if (kind === "terminal") throw error;
-        if (kind === "service") {
-          provider.noteFailure(ctx.state, error);
-          splayer.log.warn(
-            `${provider.name}\u514D\u8D39\u6E90\u515C\u5E95\u5931\u8D25\uFF1A${redactSensitiveData(error?.message ?? error)}`
-          );
-        } else if (kind === "candidate") {
-          logFallbackCandidateFailure(provider, error?.candidateId, error);
-        } else {
-          throw pluginError(
-            "FALLBACK_CLASSIFY_INVALID",
-            `\u515C\u5E95 provider ${provider.id} \u8FD4\u56DE\u4E86\u672A\u77E5\u7684\u5931\u8D25\u5206\u7C7B\uFF1A${String(kind)}\u3002`
-          );
-        }
-      }
-    }
-    return null;
-  };
-  var createResolutionCore = () => {
-    const sharePending = async (state, map, key, operation) => {
-      if (!state.config.smartCache) return operation();
-      const existing = map.get(key);
-      if (existing) return existing;
-      if (map.size >= CACHE_LIMIT) return operation();
-      const pending = Promise.resolve().then(operation);
-      map.set(key, pending);
-      try {
-        return await pending;
-      } finally {
-        if (map.get(key) === pending) map.delete(key);
-      }
-    };
+
+  // src/providers/chksz/client.js
+  function createChkszClient(runtime, sessions2) {
+    const { getSession, assertCurrentSession } = sessions2;
+    const requestWithTimeout2 = (url, options, code) => requestWithTimeout(runtime, url, options, code);
     const assertRateLimit = (state) => {
-      const remaining = remainingSeconds(state.rateLimitUntil);
+      const remaining = breakerRemaining(state, "chksz:account");
       if (remaining > 0) {
         throw pluginError(
           RATE_LIMIT_ERROR,
@@ -1086,47 +1337,38 @@
         );
       }
     };
-    const noteRateLimit = (state, error) => {
-      if (Number(error?.status) !== 429) return;
-      const retryAfter = Number(error?.retryAfterSeconds);
-      const seconds = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : RATE_LIMIT_COOLDOWN / 1e3;
-      const until = Date.now() + Math.min(seconds * 1e3, MAX_RATE_LIMIT_COOLDOWN);
-      state.rateLimitUntil = Math.max(state.rateLimitUntil, until);
-    };
+    const breakerRemaining = (state, key) => remainingSeconds(state.breaker.inspect(key).openUntil);
     const isUpstreamUnavailableError = (error) => [502, 503, 504].includes(Number(error?.status));
     const canDirectSearch = (state, source) => Boolean(getSourcePolicy(source).directSearch) && Boolean(state?.config.directSearchFallback);
-    const coolingDownPlatform = (state, source) => coolingDownChannel(state, source) || (canDirectSearch(state, source) ? 0 : coolingDown(state.searchCooldowns, source));
-    const noteChannelFailure = (state, source, error) => {
-      if (!isUpstreamUnavailableError(error)) return;
-      state.channelCooldowns.set(source, Date.now() + cooldownMillis(error, CHANNEL_COOLDOWN));
-    };
+    const coolingDownPlatform = (state, source) => breakerRemaining(state, `chksz:${source}:playback`) || (canDirectSearch(state, source) ? 0 : breakerRemaining(state, `chksz:${source}:search`));
     const isSearchNotFoundError = (error) => error?.code === "CHKSZ_HTTP_404" && !isUnavailableQualityError(error);
     const noteSearchOutcome = (state, source, keyword, error) => {
       if (!error) {
-        state.searchFailures.delete(source);
-        state.searchCooldowns.delete(source);
+        state.providers.chksz.searchFailures.delete(source);
         return;
       }
       if (isUpstreamUnavailableError(error)) {
-        state.searchCooldowns.set(source, Date.now() + cooldownMillis(error, CHANNEL_COOLDOWN));
         return;
       }
       if (!isSearchNotFoundError(error)) return;
-      const keywords = state.searchFailures.get(source) ?? /* @__PURE__ */ new Set();
+      const keywords = state.providers.chksz.searchFailures.get(source) ?? /* @__PURE__ */ new Set();
       keywords.add(keyword);
-      state.searchFailures.set(source, keywords);
+      state.providers.chksz.searchFailures.set(source, keywords);
       if (keywords.size >= SEARCH_OUTAGE_THRESHOLD) {
-        state.searchFailures.delete(source);
-        state.searchCooldowns.set(source, Date.now() + CHANNEL_COOLDOWN);
+        state.providers.chksz.searchFailures.delete(source);
+        state.breaker.complete(
+          state.breaker.acquire(`chksz:${source}:search`),
+          "service"
+        );
       }
     };
     const trackUnavailableKey = (source, id) => `${source}:${String(id)}`;
     const readUnavailableTrack = (state, source, id) => {
       const key = trackUnavailableKey(source, id);
-      const entry = state.unavailableTracks.get(key);
+      const entry = state.providers.chksz.unavailableTracks.get(key);
       if (!entry) return void 0;
       if (entry.until <= Date.now()) {
-        state.unavailableTracks.delete(key);
+        state.providers.chksz.unavailableTracks.delete(key);
         return void 0;
       }
       return entry.error;
@@ -1134,11 +1376,13 @@
     const rememberUnavailableTrack = (state, source, id, error) => {
       if (!state.config.smartCache) return;
       const key = trackUnavailableKey(source, id);
-      state.unavailableTracks.delete(key);
-      while (state.unavailableTracks.size >= CACHE_LIMIT) {
-        state.unavailableTracks.delete(state.unavailableTracks.keys().next().value);
+      state.providers.chksz.unavailableTracks.delete(key);
+      while (state.providers.chksz.unavailableTracks.size >= CACHE_LIMIT) {
+        state.providers.chksz.unavailableTracks.delete(
+          state.providers.chksz.unavailableTracks.keys().next().value
+        );
       }
-      state.unavailableTracks.set(key, {
+      state.providers.chksz.unavailableTracks.set(key, {
         error,
         until: Date.now() + TRACK_UNAVAILABLE_TTL
       });
@@ -1187,7 +1431,7 @@
       const code = status > 0 ? `CHKSZ_HTTP_${status}` : "CHKSZ_HTTP_ERROR";
       const error = pluginError(code, parts.join("\uFF1A"));
       error.status = status;
-      const retryAfterSeconds = Number(retryAfter);
+      const retryAfterSeconds = parseRetryAfterSeconds(retryAfter);
       if (Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0) {
         error.retryAfterSeconds = retryAfterSeconds;
       }
@@ -1200,7 +1444,10 @@
       const isHttpStatus = apiCode >= 400 && apiCode <= 599;
       const prefix = isHttpStatus ? `ChKSz \u8BF7\u6C42\u5931\u8D25\uFF08HTTP ${apiCode}\uFF09` : `ChKSz \u8FD4\u56DE\u9519\u8BEF\u7801 ${apiCode}`;
       const code = isHttpStatus ? `CHKSZ_HTTP_${apiCode}` : `CHKSZ_API_${apiCode}`;
-      const error = pluginError(code, bodyMessage ? `${prefix}\uFF1A${bodyMessage}` : prefix);
+      const error = pluginError(
+        code,
+        bodyMessage ? `${prefix}\uFF1A${bodyMessage}` : prefix
+      );
       error.status = apiCode;
       throw error;
     };
@@ -1211,13 +1458,13 @@
     const isProviderError = (error) => /^CHKSZ_(HTTP(?:_\d{3}|_ERROR)|API_|INVALID_RESPONSE)/.test(
       String(error?.code)
     );
-    const performRequestJson = async (endpoint, params, { budget, deadline, state }) => {
-      let timeout = REQUEST_TIMEOUT;
-      let timeoutCode = REQUEST_TIMEOUT_ERROR;
+    const performRequestJson = async (endpoint, params, { budget, deadline, state, globalBudget }) => {
+      let timeout = 2e4;
+      let timeoutCode = "CHKSZ_REQUEST_TIMEOUT";
       const remainingResolutionTime = Number.isFinite(deadline) ? deadline - Date.now() : Infinity;
       if (remainingResolutionTime <= 0) {
         throw pluginError(
-          RESOLUTION_TIMEOUT_ERROR,
+          "CHKSZ_RESOLUTION_TIMEOUT",
           "SPlayer \u64AD\u653E\u5730\u5740\u89E3\u6790\u5DF2\u8FBE\u5230\u65F6\u95F4\u4E0A\u9650\u3002"
         );
       }
@@ -1230,15 +1477,16 @@
           );
         }
         budget.remaining -= 1;
-        timeout = Math.max(1, Math.min(REQUEST_TIMEOUT, remainingTime));
+        timeout = Math.max(1, Math.min(2e4, remainingTime));
         timeoutCode = CROSS_PLATFORM_LIMIT_ERROR;
       }
       if (Number.isFinite(remainingResolutionTime)) {
         if (remainingResolutionTime < timeout) {
-          timeoutCode = RESOLUTION_TIMEOUT_ERROR;
+          timeoutCode = "CHKSZ_RESOLUTION_TIMEOUT";
         }
         timeout = Math.max(1, Math.min(timeout, remainingResolutionTime));
       }
+      spendBudget(globalBudget);
       const requestUrl = buildApiUrl(endpoint, params, state.apiKey);
       const requestOptions = {
         method: "GET",
@@ -1247,7 +1495,11 @@
       };
       let response;
       try {
-        response = await requestWithTimeout(requestUrl, requestOptions, timeoutCode);
+        response = await requestWithTimeout2(
+          requestUrl,
+          requestOptions,
+          timeoutCode
+        );
       } catch (error) {
         if (isHostCancellationError(error)) {
           const code = typeof error?.code === "string" && error.code ? error.code : "PLUGIN_CANCELLED";
@@ -1260,10 +1512,10 @@
           throw error;
         }
         if (isHostRequestTimeoutError(error)) {
-          const hostTimeoutCode = timeoutCode === RESOLUTION_TIMEOUT_ERROR && Number.isFinite(deadline) && Date.now() >= deadline ? RESOLUTION_TIMEOUT_ERROR : timeoutCode === CROSS_PLATFORM_LIMIT_ERROR && budget && Date.now() >= budget.deadline ? CROSS_PLATFORM_LIMIT_ERROR : REQUEST_TIMEOUT_ERROR;
+          const hostTimeoutCode = timeoutCode === "CHKSZ_RESOLUTION_TIMEOUT" && Number.isFinite(deadline) && Date.now() >= deadline ? "CHKSZ_RESOLUTION_TIMEOUT" : timeoutCode === CROSS_PLATFORM_LIMIT_ERROR && budget && Date.now() >= budget.deadline ? CROSS_PLATFORM_LIMIT_ERROR : "CHKSZ_REQUEST_TIMEOUT";
           throw pluginError(
             hostTimeoutCode,
-            hostTimeoutCode === RESOLUTION_TIMEOUT_ERROR ? "SPlayer \u64AD\u653E\u5730\u5740\u89E3\u6790\u5DF2\u8FBE\u5230\u65F6\u95F4\u4E0A\u9650\u3002" : hostTimeoutCode === CROSS_PLATFORM_LIMIT_ERROR ? "ChKSz \u8DE8\u5E73\u53F0\u515C\u5E95\u5DF2\u8FBE\u5230\u8BF7\u6C42\u6216\u65F6\u95F4\u4E0A\u9650\u3002" : `ChKSz \u8BF7\u6C42\u8D85\u8FC7 ${timeout} \u6BEB\u79D2\u3002`
+            hostTimeoutCode === "CHKSZ_RESOLUTION_TIMEOUT" ? "SPlayer \u64AD\u653E\u5730\u5740\u89E3\u6790\u5DF2\u8FBE\u5230\u65F6\u95F4\u4E0A\u9650\u3002" : hostTimeoutCode === CROSS_PLATFORM_LIMIT_ERROR ? "ChKSz \u8DE8\u5E73\u53F0\u515C\u5E95\u5DF2\u8FBE\u5230\u8BF7\u6C42\u6216\u65F6\u95F4\u4E0A\u9650\u3002" : `ChKSz \u8BF7\u6C42\u8D85\u8FC7 ${timeout} \u6BEB\u79D2\u3002`
           );
         }
         throw pluginError(
@@ -1285,7 +1537,9 @@
     };
     const requestKey = (endpoint, params) => JSON.stringify([
       endpoint,
-      Object.entries(params).sort(([left], [right]) => left.localeCompare(right))
+      Object.entries(params).sort(
+        ([left], [right]) => left.localeCompare(right)
+      )
     ]);
     const isTierUnavailable = (error) => isUnavailableQualityError(error) || error?.code === DELIVERY_UNUSABLE_ERROR;
     const hasActionMetadata = (body, action) => {
@@ -1297,26 +1551,86 @@
       const state = context.state ?? getSession();
       assertCurrentSession(state);
       if (Number.isFinite(context.deadline) && Date.now() >= context.deadline) {
-        throw pluginError(RESOLUTION_TIMEOUT_ERROR, "SPlayer \u64AD\u653E\u5730\u5740\u89E3\u6790\u5DF2\u8FBE\u5230\u65F6\u95F4\u4E0A\u9650\u3002");
+        throw pluginError(
+          "CHKSZ_RESOLUTION_TIMEOUT",
+          "SPlayer \u64AD\u653E\u5730\u5740\u89E3\u6790\u5DF2\u8FBE\u5230\u65F6\u95F4\u4E0A\u9650\u3002"
+        );
       }
       if (context.budget && Date.now() >= context.budget.deadline) {
-        throw pluginError(CROSS_PLATFORM_LIMIT_ERROR, "ChKSz \u8DE8\u5E73\u53F0\u515C\u5E95\u5DF2\u8FBE\u5230\u8BF7\u6C42\u6216\u65F6\u95F4\u4E0A\u9650\u3002");
+        throw pluginError(
+          CROSS_PLATFORM_LIMIT_ERROR,
+          "ChKSz \u8DE8\u5E73\u53F0\u515C\u5E95\u5DF2\u8FBE\u5230\u8BF7\u6C42\u6216\u65F6\u95F4\u4E0A\u9650\u3002"
+        );
       }
       const key = requestKey(endpoint, params);
-      const cached = state.config.smartCache && readCache(state.responses, key);
+      const cached = state.config.smartCache && readCache(state.providers.chksz.responses, key);
       if (cached && (cached.error || !context.action || hasActionMetadata(cached.body, context.action))) {
-        splayer.log.debug(`ChKSz \u590D\u7528\u7F13\u5B58\uFF1A${endpoint}`);
+        runtime.log.debug(`ChKSz \u590D\u7528\u7F13\u5B58\uFF1A${endpoint}`);
         if (cached.error) throw cached.error;
         return cached.body;
       }
       let body;
+      const source = Object.entries(SOURCE_POLICIES).find(
+        ([, policy]) => policy.playback.endpoint === endpoint || policy.search.endpoint === endpoint || Object.values(policy.actions).some(
+          (action) => action.endpoint === endpoint
+        )
+      )?.[0];
+      const channel = `chksz:${source}:${params.msg || params.keyword ? "search" : "playback"}`;
+      let accountTicket, channelTicket;
+      const acquire = (id) => {
+        if (!context.breakerScope) return state.breaker.acquire(id);
+        const tickets = context.breakerScope.tickets;
+        if (!tickets.has(id)) {
+          const ticket = state.breaker.acquire(id);
+          if (ticket) tickets.set(id, ticket);
+        }
+        return tickets.get(id);
+      };
       try {
         assertRateLimit(state);
+        accountTicket = acquire("chksz:account");
+        channelTicket = acquire(channel);
+        if (!accountTicket || !channelTicket) {
+          state.breaker.complete(accountTicket, "candidate");
+          state.breaker.complete(channelTicket, "candidate");
+          throw pluginError(
+            "CHKSZ_CHANNEL_COOLDOWN",
+            "ChKSz \u901A\u9053\u51B7\u5374\u4E2D\u6216\u534A\u5F00\u63A2\u6D4B\u5DF2\u5728\u8FDB\u884C\uFF0C\u672A\u53D1\u8D77\u8BF7\u6C42\u3002"
+          );
+        }
         body = await performRequestJson(endpoint, params, { ...context, state });
+        assertCurrentSession(state);
+        if (!context.breakerScope) {
+          state.breaker.complete(accountTicket, "candidate");
+          state.breaker.complete(channelTicket, "candidate");
+        }
       } catch (error) {
-        noteRateLimit(state, error);
+        if (isAccountError(error))
+          state.breaker.complete(
+            accountTicket,
+            "service",
+            error.retryAfterSeconds
+          );
+        if (isUpstreamUnavailableError(error))
+          state.breaker.complete(
+            channelTicket,
+            "service",
+            error.retryAfterSeconds
+          );
+        if (!context.breakerScope || isTerminalError(error)) {
+          state.breaker.complete(accountTicket, "candidate");
+          state.breaker.complete(channelTicket, "candidate");
+        }
+        if (accountTicket?.settled)
+          context.breakerScope?.tickets.delete("chksz:account");
+        if (channelTicket?.settled) context.breakerScope?.tickets.delete(channel);
         if (state.config.smartCache && isUnavailableQualityError(error)) {
-          writeCache(state.responses, key, { error }, Date.now() + UNAVAILABLE_TTL);
+          writeCache(
+            state.providers.chksz.responses,
+            key,
+            { error },
+            Date.now() + UNAVAILABLE_TTL
+          );
         }
         throw error;
       }
@@ -1328,21 +1642,63 @@
           );
           if (hasSearchShape) {
             const ttl = extractCandidates(body).length ? CACHE_TTL : UNAVAILABLE_TTL;
-            writeCache(state.responses, key, { body }, Date.now() + ttl);
+            writeCache(
+              state.providers.chksz.responses,
+              key,
+              { body },
+              Date.now() + ttl
+            );
           }
         } else {
           const expiry = extractExpiry(body);
           if (extractUrl(body) && expiry) {
-            writeCache(state.responses, key, { body }, Math.min(expiry - URL_EXPIRY_MARGIN, Date.now() + CACHE_TTL));
+            writeCache(
+              state.providers.chksz.responses,
+              key,
+              { body },
+              Math.min(expiry - URL_EXPIRY_MARGIN, Date.now() + CACHE_TTL)
+            );
           }
-          for (const [source, policy] of Object.entries(SOURCE_POLICIES)) {
+          for (const [source2, policy] of Object.entries(SOURCE_POLICIES)) {
             if (policy.playback.endpoint === endpoint && params[policy.identity.idParameter] != null) {
-              writeCache(state.metadata, JSON.stringify([source, String(params[policy.identity.idParameter])]), body, Date.now() + CACHE_TTL);
+              writeCache(
+                state.providers.chksz.metadata,
+                JSON.stringify([
+                  source2,
+                  String(params[policy.identity.idParameter])
+                ]),
+                body,
+                Date.now() + CACHE_TTL
+              );
             }
           }
         }
       }
       return body;
+    };
+    const withBreakerOutcome = async (context, operation, isHit) => {
+      const breakerScope = { tickets: /* @__PURE__ */ new Map(), acceptedSource: void 0 };
+      const scoped = { ...context, breakerScope };
+      let hit = false;
+      try {
+        const result = await operation(scoped);
+        assertCurrentSession(context.state);
+        if (Date.now() >= context.deadline)
+          throw pluginError(
+            "CHKSZ_RESOLUTION_TIMEOUT",
+            "SPlayer \u64AD\u653E\u5730\u5740\u89E3\u6790\u5DF2\u8FBE\u5230\u65F6\u95F4\u4E0A\u9650\u3002"
+          );
+        hit = isHit(result);
+        return result;
+      } finally {
+        for (const [id, ticket] of breakerScope.tickets) {
+          const accepted = id === "chksz:account" || id.startsWith(`chksz:${breakerScope.acceptedSource}:`);
+          context.state.breaker.complete(
+            ticket,
+            hit && accepted ? "success" : "candidate"
+          );
+        }
+      }
     };
     const extractUrl = (body) => {
       const candidates = [
@@ -1399,26 +1755,60 @@
       if (expire) result.expire = expire;
       return result;
     };
-    const selectQualityCandidates = (policy, requestedQuality, config = {}) => {
-      const { economyMode = false, playableFirst = true } = config;
-      const logicalQualities = economyMode ? [requestedQuality, "lq"] : policy.playback.qualityFallbacks?.[requestedQuality] ?? [requestedQuality];
-      const attemptedNativeQualities = /* @__PURE__ */ new Set();
-      const { qualityValues } = policy.playback;
-      const candidates = logicalQualities.flatMap(
-        (candidateQuality) => [
-          qualityValues[candidateQuality],
-          ...economyMode ? [] : policy.playback.qualityAlternatives?.[candidateQuality] ?? []
-        ].map((nativeQuality) => ({ candidateQuality, nativeQuality }))
-      ).filter(({ nativeQuality }) => {
-        if (attemptedNativeQualities.has(nativeQuality)) return false;
-        attemptedNativeQualities.add(nativeQuality);
-        return true;
-      });
-      if (!playableFirst || economyMode) return candidates;
-      return [
-        ...candidates.filter(({ nativeQuality }) => !MASTER_TIER_LEVELS.has(nativeQuality)),
-        ...candidates.filter(({ nativeQuality }) => MASTER_TIER_LEVELS.has(nativeQuality))
-      ];
+    return {
+      withBreakerOutcome,
+      requestJson,
+      requestKey,
+      hasActionMetadata,
+      extractUrl,
+      extractExpiry,
+      readServedQuality,
+      normalisePlaybackResponse,
+      readUnavailableTrack,
+      rememberUnavailableTrack,
+      isUnavailableQualityError,
+      isTierUnavailable,
+      isOperationalError,
+      isProviderError,
+      isUpstreamUnavailableError,
+      canDirectSearch,
+      coolingDownPlatform,
+      noteSearchOutcome
+    };
+  }
+
+  // src/providers/chksz/playback.js
+  function createPlayback(runtime, sessions2, { client, probe: probe2 }) {
+    const { probeDelivery } = probe2;
+    const {
+      requestJson,
+      extractUrl,
+      readServedQuality,
+      normalisePlaybackResponse,
+      readUnavailableTrack,
+      rememberUnavailableTrack,
+      isUnavailableQualityError,
+      isTierUnavailable
+    } = client;
+    const cachedBody = (state, endpoint, params) => state.config.smartCache && readCache(
+      state.providers.chksz.responses,
+      client.requestKey(endpoint, params)
+    )?.body;
+    const hasCachedPlayback = (state, source, id, quality) => {
+      const { policy, requestedQuality } = buildTrackParams(source, id, quality);
+      return selectQualityCandidates(policy, requestedQuality, state.config).some(
+        ({ candidateQuality, nativeQuality }) => {
+          const { params } = buildTrackParams(
+            source,
+            id,
+            candidateQuality,
+            nativeQuality
+          );
+          return Boolean(
+            extractUrl(cachedBody(state, policy.playback.endpoint, params))
+          );
+        }
+      );
     };
     const resolveOnPlatform = async (source, quality, id, requestContext = {}) => {
       const { policy, requestedQuality } = buildTrackParams(source, id, quality);
@@ -1426,17 +1816,52 @@
       const remembered = state ? readUnavailableTrack(state, source, id) : void 0;
       if (remembered) throw remembered;
       const economyMode = state?.config.economyMode;
-      const qualityCandidates = selectQualityCandidates(policy, requestedQuality, state?.config);
+      let qualityCandidates = selectQualityCandidates(
+        policy,
+        requestedQuality,
+        state?.config
+      );
+      if (requestContext.cacheOnly)
+        qualityCandidates = qualityCandidates.filter(
+          ({ candidateQuality, nativeQuality }) => {
+            const { params } = buildTrackParams(
+              source,
+              id,
+              candidateQuality,
+              nativeQuality
+            );
+            return Boolean(
+              extractUrl(cachedBody(state, policy.playback.endpoint, params))
+            );
+          }
+        );
       let body;
       let resolvedQuality = requestedQuality;
-      for (const [index, { candidateQuality, nativeQuality }] of qualityCandidates.entries()) {
-        const { params } = buildTrackParams(source, id, candidateQuality, nativeQuality);
+      for (const [
+        index,
+        { candidateQuality, nativeQuality }
+      ] of qualityCandidates.entries()) {
+        const { params } = buildTrackParams(
+          source,
+          id,
+          candidateQuality,
+          nativeQuality
+        );
         try {
-          body = await requestJson(policy.playback.endpoint, params, requestContext);
+          body = await requestJson(
+            policy.playback.endpoint,
+            params,
+            requestContext
+          );
           if (state?.config.verifyDelivery) {
             const candidateUrl = extractUrl(body);
             if (candidateUrl) {
-              const unusable = await probeDelivery(candidateUrl, state, requestContext.deadline);
+              const unusable = await probeDelivery(
+                candidateUrl,
+                state,
+                requestContext.deadline,
+                { globalBudget: requestContext.globalBudget }
+              );
               if (unusable) throw pluginError(DELIVERY_UNUSABLE_ERROR, unusable);
             }
           }
@@ -1454,62 +1879,63 @@
       result.quality = readServedQuality(body) || resolvedQuality;
       return { result, body };
     };
-    const extractCandidates = (body) => {
-      for (const container of [body, body?.data, body?.result]) {
-        if (Array.isArray(container)) return container;
-        if (Array.isArray(container?.list)) return container.list;
-      }
-      return [];
-    };
-    const extractTrackDetails = (body) => {
-      for (const container of [body, body?.data, body?.result]) {
-        if (!isRecord(container)) continue;
-        const details = {};
-        for (const key of ["name", "singer", "artist", "artists", "interval", "duration"]) {
-          if (container[key] !== void 0 && container[key] !== null && container[key] !== "") {
-            details[key] = container[key];
-          }
-        }
-        if (!details.singer) {
-          const singer = textOrEmpty(details.artist || details.artists);
-          if (singer) details.singer = singer;
-        }
-        if (Object.keys(details).length > 0) return details;
-      }
-      return {};
-    };
-    const normaliseCandidate = (candidate) => {
-      if (!isRecord(candidate) || textOrEmpty(candidate.singer)) return candidate;
-      const singer = textOrEmpty(candidate.artist || candidate.artists);
-      return singer ? { ...candidate, singer } : candidate;
-    };
-    const performDirectSearch = async (source, keyword, { budget, deadline, state } = {}) => {
+    return { resolveOnPlatform, hasCachedPlayback };
+  }
+
+  // src/providers/chksz/search.js
+  function createSearch(runtime, sessions2, { client, playback }) {
+    const { assertCurrentSession } = sessions2;
+    const requestWithTimeout2 = (url, options, code) => requestWithTimeout(runtime, url, options, code);
+    const {
+      requestJson,
+      requestKey,
+      isOperationalError,
+      isProviderError,
+      canDirectSearch,
+      coolingDownPlatform,
+      noteSearchOutcome
+    } = client;
+    const { resolveOnPlatform } = playback;
+    const breakerRemaining = (state, key) => remainingSeconds(state.breaker.inspect(key).openUntil);
+    const performDirectSearch = async (source, keyword, { budget, deadline, state, globalBudget, breakerScope } = {}) => {
       const { directSearch } = getSourcePolicy(source);
       if (state) assertCurrentSession(state);
       const cacheKey = requestKey(directSearch.cacheVersion, { keyword });
       const assertSearchDeadline = () => {
         if (Number.isFinite(deadline) && Date.now() >= deadline) {
-          throw pluginError(RESOLUTION_TIMEOUT_ERROR, "SPlayer \u64AD\u653E\u5730\u5740\u89E3\u6790\u5DF2\u8FBE\u5230\u65F6\u95F4\u4E0A\u9650\u3002");
+          throw pluginError(
+            "CHKSZ_RESOLUTION_TIMEOUT",
+            "SPlayer \u64AD\u653E\u5730\u5740\u89E3\u6790\u5DF2\u8FBE\u5230\u65F6\u95F4\u4E0A\u9650\u3002"
+          );
         }
         if (budget && Date.now() >= budget.deadline) {
-          throw pluginError(CROSS_PLATFORM_LIMIT_ERROR, "ChKSz \u8DE8\u5E73\u53F0\u515C\u5E95\u5DF2\u8FBE\u5230\u8BF7\u6C42\u6216\u65F6\u95F4\u4E0A\u9650\u3002");
+          throw pluginError(
+            CROSS_PLATFORM_LIMIT_ERROR,
+            "ChKSz \u8DE8\u5E73\u53F0\u515C\u5E95\u5DF2\u8FBE\u5230\u8BF7\u6C42\u6216\u65F6\u95F4\u4E0A\u9650\u3002"
+          );
         }
       };
       assertSearchDeadline();
       if (state?.config.smartCache) {
-        const cached = readCache(state.responses, cacheKey);
+        const cached = readCache(state.providers.chksz.responses, cacheKey);
         if (cached?.candidates) return cached.candidates;
       }
-      const cooldown = state ? coolingDown(state.directSearchCooldowns, source) : 0;
+      const cooldown = state ? breakerRemaining(state, `chksz:${source}:direct`) : 0;
       if (cooldown > 0) {
-        throw pluginError(DIRECT_SEARCH_ERROR, `${directSearch.name}\u6545\u969C\u51B7\u5374\u4E2D\uFF08${cooldown} \u79D2\uFF09\uFF0C\u672A\u53D1\u8D77\u8BF7\u6C42\u3002`);
+        throw pluginError(
+          DIRECT_SEARCH_ERROR,
+          `${directSearch.name}\u6545\u969C\u51B7\u5374\u4E2D\uFF08${cooldown} \u79D2\uFF09\uFF0C\u672A\u53D1\u8D77\u8BF7\u6C42\u3002`
+        );
       }
       let timeout = DIRECT_SEARCH_TIMEOUT;
-      let timeoutCode = REQUEST_TIMEOUT_ERROR;
+      let timeoutCode = "CHKSZ_REQUEST_TIMEOUT";
       if (budget) {
         const remaining = budget.deadline - Date.now();
         if (remaining <= 0) {
-          throw pluginError(CROSS_PLATFORM_LIMIT_ERROR, "ChKSz \u8DE8\u5E73\u53F0\u515C\u5E95\u5DF2\u8FBE\u5230\u8BF7\u6C42\u6216\u65F6\u95F4\u4E0A\u9650\u3002");
+          throw pluginError(
+            CROSS_PLATFORM_LIMIT_ERROR,
+            "ChKSz \u8DE8\u5E73\u53F0\u515C\u5E95\u5DF2\u8FBE\u5230\u8BF7\u6C42\u6216\u65F6\u95F4\u4E0A\u9650\u3002"
+          );
         }
         if (remaining <= timeout) {
           timeout = remaining;
@@ -1519,63 +1945,92 @@
       if (Number.isFinite(deadline)) {
         const remaining = deadline - Date.now();
         if (remaining <= 0) {
-          throw pluginError(RESOLUTION_TIMEOUT_ERROR, "SPlayer \u64AD\u653E\u5730\u5740\u89E3\u6790\u5DF2\u8FBE\u5230\u65F6\u95F4\u4E0A\u9650\u3002");
+          throw pluginError(
+            "CHKSZ_RESOLUTION_TIMEOUT",
+            "SPlayer \u64AD\u653E\u5730\u5740\u89E3\u6790\u5DF2\u8FBE\u5230\u65F6\u95F4\u4E0A\u9650\u3002"
+          );
         }
         if (remaining < timeout) {
           timeout = remaining;
-          timeoutCode = RESOLUTION_TIMEOUT_ERROR;
+          timeoutCode = "CHKSZ_RESOLUTION_TIMEOUT";
         }
       }
-      let response;
-      try {
-        response = await requestWithTimeout(
-          directSearch.endpoint,
-          {
-            ...directSearch.request(keyword),
-            responseType: "json",
-            timeout: Math.max(1, timeout)
-          },
-          timeoutCode
+      const channel = `chksz:${source}:direct`;
+      const ticket = breakerScope?.tickets.get(channel) ?? state?.breaker.acquire(channel);
+      if (state && !ticket)
+        throw pluginError(
+          DIRECT_SEARCH_ERROR,
+          `${directSearch.name}\u534A\u5F00\u63A2\u6D4B\u6B63\u5728\u8FDB\u884C\uFF0C\u672A\u53D1\u8D77\u8BF7\u6C42\u3002`
         );
-      } catch (error) {
-        if (isHostCancellationError(error) || isResolutionTimeoutError(error) || isCrossPlatformLimitError(error)) {
-          throw error;
+      if (ticket && breakerScope) breakerScope.tickets.set(channel, ticket);
+      try {
+        let response;
+        spendBudget(globalBudget);
+        try {
+          response = await requestWithTimeout2(
+            directSearch.endpoint,
+            {
+              ...directSearch.request(keyword),
+              responseType: "json",
+              timeout: Math.max(1, timeout)
+            },
+            timeoutCode
+          );
+        } catch (error) {
+          if (isHostCancellationError(error) || isResolutionTimeoutError(error) || isCrossPlatformLimitError(error)) {
+            throw error;
+          }
+          if (state) assertCurrentSession(state);
+          assertSearchDeadline();
+          throw pluginError(
+            DIRECT_SEARCH_ERROR,
+            `${directSearch.name}\u8BF7\u6C42\u5931\u8D25\uFF1A${redactSensitiveData(error?.message ?? error)}`
+          );
         }
         if (state) assertCurrentSession(state);
         assertSearchDeadline();
-        throw pluginError(
-          DIRECT_SEARCH_ERROR,
-          `${directSearch.name}\u8BF7\u6C42\u5931\u8D25\uFF1A${redactSensitiveData(error?.message ?? error)}`
+        const status = Number(response?.status) || 0;
+        if (status < 200 || status >= 300) {
+          throw pluginError(
+            DIRECT_SEARCH_ERROR,
+            `${directSearch.name}\u8FD4\u56DE HTTP ${status}\u3002`
+          );
+        }
+        const body = parseLooseJson(response?.body);
+        if (!body) {
+          throw pluginError(
+            DIRECT_SEARCH_ERROR,
+            `${directSearch.name}\u8FD4\u56DE\u7684\u4E0D\u662F\u6709\u6548 JSON\u3002`
+          );
+        }
+        const candidates = directSearch.candidates(body);
+        if (state?.config.smartCache) {
+          writeCache(
+            state.providers.chksz.responses,
+            cacheKey,
+            { candidates },
+            Date.now() + (candidates.length ? CACHE_TTL : UNAVAILABLE_TTL)
+          );
+        }
+        if (!breakerScope) state?.breaker.complete(ticket, "candidate");
+        return candidates;
+      } catch (error) {
+        state?.breaker.complete(
+          ticket,
+          isTerminalError(error) || isCrossPlatformLimitError(error) ? "candidate" : "service",
+          error.retryAfterSeconds
         );
+        breakerScope?.tickets.delete(channel);
+        throw error;
       }
-      if (state) assertCurrentSession(state);
-      assertSearchDeadline();
-      const status = Number(response?.status) || 0;
-      if (status < 200 || status >= 300) {
-        throw pluginError(DIRECT_SEARCH_ERROR, `${directSearch.name}\u8FD4\u56DE HTTP ${status}\u3002`);
-      }
-      const body = parseLooseJson(response?.body);
-      if (!body) {
-        throw pluginError(DIRECT_SEARCH_ERROR, `${directSearch.name}\u8FD4\u56DE\u7684\u4E0D\u662F\u6709\u6548 JSON\u3002`);
-      }
-      const candidates = directSearch.candidates(body);
-      if (state?.config.smartCache) {
-        writeCache(
-          state.responses,
-          cacheKey,
-          { candidates },
-          Date.now() + (candidates.length ? CACHE_TTL : UNAVAILABLE_TTL)
-        );
-      }
-      return candidates;
     };
-    const isSearchTermination = (error) => isHostCancellationError(error) || isResolutionTimeoutError(error) || isCrossPlatformLimitError(error) || isAccountError(error);
+    const isSearchTermination = (error) => isTerminalError(error) || isCrossPlatformLimitError(error) || isAccountError(error);
     const searchCandidates = async (source, keyword, requestContext = {}) => {
       const policy = getSourcePolicy(source);
       const { search, directSearch } = policy;
       const state = requestContext.state;
       const useDirect = canDirectSearch(state, source);
-      const searchCooldown = state ? coolingDown(state.searchCooldowns, source) : 0;
+      const searchCooldown = state ? breakerRemaining(state, `chksz:${source}:search`) : 0;
       let providerError;
       if (searchCooldown > 0) {
         providerError = pluginError(
@@ -1583,7 +2038,7 @@
           `${policy.name}\u641C\u7D22\u901A\u9053\u6545\u969C\u51B7\u5374\u4E2D\uFF08${searchCooldown} \u79D2\uFF09\uFF0C\u672A\u53D1\u8D77\u8BF7\u6C42\u3002`
         );
         if (!useDirect) throw providerError;
-        splayer.log.warn(providerError.message);
+        runtime.log.warn(providerError.message);
       } else {
         try {
           const body = await requestJson(
@@ -1597,13 +2052,18 @@
         } catch (error) {
           if (isSearchTermination(error)) throw error;
           if (state) noteSearchOutcome(state, source, keyword, error);
-          if (!useDirect || !(isProviderError(error) || isOperationalError(error))) throw error;
+          if (!useDirect || !(isProviderError(error) || isOperationalError(error)))
+            throw error;
           providerError = error;
         }
       }
       try {
-        const candidates = await performDirectSearch(source, keyword, requestContext);
-        splayer.log.info(
+        const candidates = await performDirectSearch(
+          source,
+          keyword,
+          requestContext
+        );
+        runtime.log.info(
           `${policy.name}\u641C\u7D22${providerError ? `\u5931\u8D25\uFF08${providerError.message}\uFF09` : "\u6CA1\u6709\u7ED3\u679C"}\uFF0C${directSearch.name}\u8FD4\u56DE ${candidates.length} \u4E2A\u5019\u9009\u3002`
         );
         return candidates;
@@ -1611,12 +2071,9 @@
         if (isSearchTermination(error)) throw error;
         if (state) {
           assertCurrentSession(state);
-          if (!coolingDown(state.directSearchCooldowns, source)) {
-            state.directSearchCooldowns.set(source, Date.now() + CHANNEL_COOLDOWN);
-          }
         }
         const message = redactSensitiveData(error?.message ?? error);
-        splayer.log.warn(message);
+        runtime.log.warn(message);
         throw pluginError(
           providerError && providerError.code !== CHANNEL_COOLDOWN_ERROR ? providerError.code : DIRECT_SEARCH_ERROR,
           `${providerError?.message ?? `${policy.name}\u641C\u7D22\u6CA1\u6709\u7ED3\u679C`}\uFF1B${message}`
@@ -1636,14 +2093,23 @@
         const id = typeof rawId === "number" ? String(rawId) : textOrEmpty(rawId);
         if (id) matches.push({ candidate, id, score });
       }
-      return matches.sort((left, right) => right.score - left.score).slice(0, requestContext.state?.config.economyMode ? 1 : CROSS_PLATFORM_MAX_CANDIDATES).map(({ candidate, id }) => ({ candidate, id }));
+      return matches.sort((left, right) => right.score - left.score).slice(
+        0,
+        requestContext.state?.config.economyMode ? 1 : CROSS_PLATFORM_MAX_CANDIDATES
+      ).map(({ candidate, id }) => ({ candidate, id }));
     };
-    const resolveAcrossPlatforms = async (policy, quality, track, deadline, state, primaryError) => {
+    const resolveAcrossPlatforms = async (policy, quality, track, deadline, state, primaryError, globalBudget, breakerScope) => {
       const budget = {
         remaining: state.config.economyMode ? 4 : CROSS_PLATFORM_REQUEST_BUDGET,
         deadline: Math.min(deadline, Date.now() + CROSS_PLATFORM_TIME_BUDGET)
       };
-      const requestContext = { budget, deadline, state };
+      const requestContext = {
+        budget,
+        deadline,
+        state,
+        globalBudget,
+        breakerScope
+      };
       const attempts = [];
       let firstRecoverableError;
       let completedSearch = false;
@@ -1656,8 +2122,12 @@
         const targetPolicy = getSourcePolicy(targetSource);
         const cooldownSeconds = coolingDownPlatform(state, targetSource);
         if (cooldownSeconds > 0) {
-          attempts.push({ name: targetPolicy.name, outcome: "cooldown", cooldownSeconds });
-          splayer.log.warn(
+          attempts.push({
+            name: targetPolicy.name,
+            outcome: "cooldown",
+            cooldownSeconds
+          });
+          runtime.log.warn(
             `${targetPolicy.name} \u4E0A\u6E38\u6545\u969C\u51B7\u5374\u4E2D\uFF0C${cooldownSeconds} \u79D2\u5185\u8DF3\u8FC7\u300A${track.name}\u300B\u7684\u8DE8\u5E73\u53F0\u5339\u914D\u3002`
           );
           continue;
@@ -1699,20 +2169,21 @@
                 ...details
               };
               if (targetSource === "tx" && matchOptions.requireDuration && parseDurationSeconds(details.interval ?? details.duration) <= 0) {
-                splayer.log.warn(
+                runtime.log.warn(
                   `${targetPolicy.name} \u5019\u9009\uFF08${id}\uFF09\u8BE6\u60C5\u7F3A\u5C11\u6709\u6548\u65F6\u957F\uFF0C\u8DF3\u8FC7\u300A${track.name}\u300B\u3002`
                 );
                 continue;
               }
               if (trackMatcher.score(track, resolvedCandidate, matchOptions) <= 0) {
-                splayer.log.warn(
+                runtime.log.warn(
                   `${targetPolicy.name} \u5019\u9009\uFF08${id}\uFF09\u672A\u901A\u8FC7\u300A${track.name}\u300B\u7684\u65F6\u957F\u6821\u9A8C\u3002`
                 );
                 continue;
               }
-              splayer.log.info(
+              runtime.log.info(
                 `\u300A${track.name}\u300B\u5728${policy.name}\u4E0D\u53EF\u7528\uFF0C\u5DF2\u6539\u7528 ${targetPolicy.name} \u64AD\u653E\uFF08${id}\uFF09\u3002`
               );
+              if (breakerScope) breakerScope.acceptedSource = targetSource;
               return resolution.result;
             } catch (error) {
               if (isHostCancellationError(error)) throw error;
@@ -1723,9 +2194,9 @@
               }
               if (isAccountError(error)) throw error;
               rememberRecoverableError(error);
-              noteChannelFailure(state, targetSource, error);
-              if (coolingDownChannel(state, targetSource) > 0) break;
-              splayer.log.warn(
+              if (breakerRemaining(state, `chksz:${targetSource}:playback`) > 0)
+                break;
+              runtime.log.warn(
                 `${targetPolicy.name} \u5339\u914D\u300A${track.name}\u300B\u5931\u8D25\uFF1A${error?.message ?? error}`
               );
             }
@@ -1740,7 +2211,7 @@
           if (isAccountError(error)) throw error;
           rememberRecoverableError(error);
           attempts.push({ name: targetPolicy.name, outcome: "error", error });
-          splayer.log.warn(
+          runtime.log.warn(
             `${targetPolicy.name} \u5339\u914D\u300A${track.name}\u300B\u5931\u8D25\uFF1A${error?.message ?? error}`
           );
         }
@@ -1763,156 +2234,99 @@
       }
       return null;
     };
-    const resolveCrossFallback = async (source, policy, quality, track, deadline, state, primaryError, fallbackContext) => {
-      let fallback = null;
-      let crossError = null;
-      try {
-        fallback = await resolveAcrossPlatforms(policy, quality, track, deadline, state, primaryError);
-      } catch (error) {
-        if (isCrossPlatformLimitError(error)) {
-          if (Date.now() >= deadline) {
-            throw pluginError(RESOLUTION_TIMEOUT_ERROR, "SPlayer \u64AD\u653E\u5730\u5740\u89E3\u6790\u5DF2\u8FBE\u5230\u65F6\u95F4\u4E0A\u9650\u3002");
-          }
-        } else if (isFallbackTermination(error)) {
-          throw error;
-        }
-        crossError = error;
-      }
-      if (fallback) return { result: fallback };
-      const fallbackResult = await runFallbackStage(
-        "cross",
-        { source, track, id: "" },
-        fallbackContext
+    return { searchCandidates, resolveAcrossPlatforms };
+  }
+
+  // src/providers/chksz/metadata.js
+  function createMetadata(runtime, sessions2, { client, search }) {
+    const { getSession, assertCurrentSession } = sessions2;
+    const requestWithTimeout2 = (url, options, code) => requestWithTimeout(runtime, url, options, code);
+    const { requestJson, requestKey, hasActionMetadata } = client;
+    const { searchCandidates } = search;
+    const hasCachedSearch = (state, task) => {
+      const policy = getSourcePolicy(task.source);
+      const query = textOrEmpty(task.keyword).slice(0, SEARCH_KEYWORD_MAX_LENGTH);
+      const key = requestKey(policy.search.endpoint, {
+        ...policy.search.params,
+        [policy.search.keywordParameter]: query
+      });
+      return Boolean(
+        state.config.smartCache && readCache(state.providers.chksz.responses, key)?.body
       );
-      if (fallbackResult) return { result: fallbackResult };
-      return { error: crossError };
     };
-    const resolveUncached = async ({ source, quality, id, track }, state) => {
-      const { policy } = buildTrackParams(source, id, quality);
-      const descriptor = trackMatcher.descriptor(track);
-      const deadline = Date.now() + RESOLUTION_TIME_BUDGET;
-      const canCrossSearch = Boolean(policy.crossPlatform) && Boolean(descriptor.name) && state.config.crossPlatformFallback;
-      const fallbackTask = { source, track: descriptor, id };
-      const fallbackContext = createFallbackContext(state, deadline);
-      const primaryCooldownSeconds = coolingDownChannel(state, source);
-      if (primaryCooldownSeconds > 0) {
-        const cooldownError = pluginError(
-          CHANNEL_COOLDOWN_ERROR,
-          `${policy.name}\u4E0A\u6E38\u901A\u9053\u51B7\u5374\u4E2D\uFF08\u8FD8\u5269 ${primaryCooldownSeconds} \u79D2\uFF09\uFF0C\u8DF3\u8FC7\u672C\u6B21\u4E3B\u6E20\u9053\u8BF7\u6C42\u3002`
-        );
-        const sameStageResult = await runFallbackStage("same", fallbackTask, fallbackContext);
-        if (sameStageResult) return sameStageResult;
-        if (!canCrossSearch) throw appendJianbinNote(cooldownError, fallbackContext);
-        const cross = await resolveCrossFallback(
-          source,
-          policy,
-          quality,
-          descriptor,
-          deadline,
-          state,
-          cooldownError,
-          fallbackContext
-        );
-        if (cross.result) return cross.result;
-        throw appendJianbinNote(
-          cross.error ?? pluginError(
-            CROSS_PLATFORM_UNAVAILABLE_ERROR,
-            `${cooldownError.message}\u4E14\u5728\u5176\u4ED6\u5E73\u53F0\u4E2D\u672A\u5339\u914D\u5230\u300A${descriptor.name}\u300B\u3002\u8BF7\u7A0D\u540E\u91CD\u8BD5\u6216\u66F4\u6362\u97F3\u6E90\u3002`
-          ),
-          fallbackContext
-        );
-      }
-      try {
-        const resolution = await resolveOnPlatform(source, quality, id, { deadline, state });
-        splayer.log.info(
-          `\u300A${descriptor.name || id}\u300B\u5DF2\u7531${policy.name}\u89E3\u6790\uFF0C\u4EA4\u4ED8\u97F3\u8D28 ${resolution.result.quality}\u3002`
-        );
-        return resolution.result;
-      } catch (error) {
-        noteChannelFailure(state, source, error);
-        const recoverable = isUnavailableQualityError(error) || isUpstreamUnavailableError(error);
-        if (!recoverable) throw error;
-        const sameStageResult = await runFallbackStage("same", fallbackTask, fallbackContext);
-        if (sameStageResult) return sameStageResult;
-        if (!canCrossSearch) throw appendJianbinNote(error, fallbackContext);
-        const cross = await resolveCrossFallback(
-          source,
-          policy,
-          quality,
-          descriptor,
-          deadline,
-          state,
-          error,
-          fallbackContext
-        );
-        if (cross.result) return cross.result;
-        if (cross.error) throw appendJianbinNote(cross.error, fallbackContext);
-        const platformNames = policy.crossPlatform.sources.map((target) => getSourcePolicy(target).name).join("\u3001");
-        if (isUpstreamUnavailableError(error)) {
-          throw appendJianbinNote(pluginError(
-            CROSS_PLATFORM_UNAVAILABLE_ERROR,
-            `${policy.name}\u65E0\u6CD5\u63D0\u4F9B\u300A${descriptor.name}\u300B\u7684\u64AD\u653E\u5730\u5740\uFF08${error.message}\uFF09\uFF0C\u4E14\u5728 ${platformNames} \u4E2D\u672A\u5339\u914D\u5230\u540C\u4E00\u9996\u6B4C\u3002\u4EE5\u4E0A\u662F\u5404\u641C\u7D22\u6216\u89E3\u6790\u901A\u9053\u7684\u72B6\u6001\uFF0C\u4E0D\u4EE3\u8868\u6B4C\u66F2\u4E0D\u5B58\u5728\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u6216\u66F4\u6362\u97F3\u6E90\u3002`
-          ), fallbackContext);
-        }
-        throw appendJianbinNote(pluginError(
-          "CHKSZ_TRACK_UNAVAILABLE",
-          `${policy.name}\u65E0\u6CD5\u63D0\u4F9B\u300A${descriptor.name}\u300B\u7684\u64AD\u653E\u5730\u5740\uFF08${error.message}\uFF09\uFF0C\u4E14\u5728 ${platformNames} \u4E2D\u672A\u5339\u914D\u5230\u540C\u4E00\u9996\u6B4C\u3002`
-        ), fallbackContext);
-      }
-    };
-    const resolve = async (input) => {
-      const state = getSession();
-      const { requestedQuality } = buildTrackParams(input.source, input.id, input.quality);
-      const key = JSON.stringify([input.source, String(input.id), requestedQuality, trackMatcher.descriptor(input.track)]);
-      const result = await sharePending(state, state.pending, key, () => resolveUncached(input, state));
-      assertCurrentSession(state);
-      return { ...result };
-    };
-    const searchMetadata2 = async ({ source, keyword, page = 1, limit = SEARCH_RESULT_LIMIT }) => {
+    const searchMetadata = async ({ source, keyword, page = 1, limit = SEARCH_RESULT_LIMIT }, context = {}) => {
       const policy = getSourcePolicy(source);
-      const state = getSession();
+      const state = context.state ?? getSession();
       const query = textOrEmpty(keyword).slice(0, SEARCH_KEYWORD_MAX_LENGTH);
-      if (!state.config.metadataFallback || !query || page !== 1) return { list: [] };
+      if (!state.config.metadataFallback || !query || page !== 1)
+        return { list: [] };
       const count = Number.isInteger(limit) ? Math.max(1, Math.min(limit, SEARCH_RESULT_LIMIT)) : SEARCH_RESULT_LIMIT;
-      const deadline = Date.now() + CROSS_PLATFORM_TIME_BUDGET;
+      const deadline = Math.min(
+        context.deadline ?? Infinity,
+        Date.now() + CROSS_PLATFORM_TIME_BUDGET
+      );
       const candidates = await searchCandidates(source, query, {
+        ...context,
         state,
         deadline,
         budget: { remaining: 2, deadline }
       });
       assertCurrentSession(state);
-      return { list: candidates.slice(0, count).map((candidate) => {
-        const id = textOrEmpty(String(candidate?.[policy.search.candidateIdField] ?? ""));
-        const seconds = parseDurationSeconds(candidate?.interval ?? candidate?.duration);
-        return {
-          id,
-          name: textOrEmpty(candidate?.name),
-          singer: textOrEmpty(candidate?.singer),
-          album: textOrEmpty(candidate?.album),
-          ...seconds > 0 ? { durationMs: seconds * 1e3 } : {},
-          cover: extractTextField(candidate, ["cover", "coverUrl", "pic", "picUrl", "albumCover"])
-        };
-      }).filter((candidate) => candidate.id && candidate.name) };
+      return {
+        list: candidates.slice(0, count).map((candidate) => {
+          const id = textOrEmpty(
+            String(candidate?.[policy.search.candidateIdField] ?? "")
+          );
+          const seconds = parseDurationSeconds(
+            candidate?.interval ?? candidate?.duration
+          );
+          return {
+            id,
+            name: textOrEmpty(candidate?.name),
+            singer: textOrEmpty(candidate?.singer),
+            album: textOrEmpty(candidate?.album),
+            ...seconds > 0 ? { durationMs: seconds * 1e3 } : {},
+            cover: extractTextField(candidate, [
+              "cover",
+              "coverUrl",
+              "pic",
+              "picUrl",
+              "albumCover"
+            ])
+          };
+        }).filter((candidate) => candidate.id && candidate.name)
+      };
     };
-    const requestSongMetadata = async (id, state) => {
+    const requestSongMetadata = async (id, state, context) => {
       if (!/^\d+$/.test(String(id))) return {};
       const url = new URL(SOURCE_POLICIES.wy.actions.musicPic.endpoint);
       url.searchParams.set("id", String(id));
       url.searchParams.set("ids", JSON.stringify([Number(id)]));
       let response;
+      assertCurrentSession(state);
+      spendBudget(context.globalBudget);
       try {
-        response = await requestWithTimeout(url.toString(), {
+        response = await requestWithTimeout2(url.toString(), {
           method: "GET",
           responseType: "json",
-          timeout: CROSS_PLATFORM_TIME_BUDGET
+          timeout: Math.max(
+            1,
+            Math.min(CROSS_PLATFORM_TIME_BUDGET, context.deadline - Date.now())
+          )
         });
       } catch (error) {
-        if (isHostCancellationError(error)) throw error;
-        throw pluginError(NETWORK_ERROR, redactSensitiveData(error?.message ?? error));
+        if (isTerminalError(error)) throw error;
+        throw pluginError(
+          NETWORK_ERROR,
+          redactSensitiveData(error?.message ?? error)
+        );
       }
       assertCurrentSession(state);
       if (response?.status < 200 || response?.status >= 300 || !response?.status) {
-        throw pluginError("CHKSZ_METADATA_FAILED", `\u7F51\u6613\u4E91\u6B4C\u66F2\u8BE6\u60C5\u8FD4\u56DE HTTP ${Number(response?.status) || 0}\u3002`);
+        throw pluginError(
+          "CHKSZ_METADATA_FAILED",
+          `\u7F51\u6613\u4E91\u6B4C\u66F2\u8BE6\u60C5\u8FD4\u56DE HTTP ${Number(response?.status) || 0}\u3002`
+        );
       }
       const body = parseLooseJson(response.body);
       if (body?.code !== 200 || !Array.isArray(body?.songs)) {
@@ -1921,185 +2335,791 @@
       const song = body.songs.find((item) => String(item?.id) === String(id));
       return { cover: song?.album?.picUrl ?? song?.al?.picUrl ?? "" };
     };
-    const requestAction2 = async (source, action, id) => {
-      const state = getSession();
+    const readActionCache = (state, source, action, id) => {
       const { endpoint, params } = buildActionRequest(source, action, id);
       const key = requestKey(endpoint, params);
       if (state.config.smartCache) {
-        const metadata = readCache(state.metadata, JSON.stringify([source, String(id)]));
+        const metadata = readCache(
+          state.providers.chksz.metadata,
+          JSON.stringify([source, String(id)])
+        );
         if (hasActionMetadata(metadata, action)) return metadata;
-        const cached = readCache(state.actions, key);
+        const cached = readCache(state.providers.chksz.actions, key);
         if (hasActionMetadata(cached, action)) return cached;
       }
+      return void 0;
+    };
+    const requestAction = async (source, action, id, context = {}) => {
+      const state = context.state ?? getSession();
+      const { endpoint, params } = buildActionRequest(source, action, id);
+      const key = requestKey(endpoint, params);
+      const cached = readActionCache(state, source, action, id);
+      if (cached) return cached;
       if (!state.config.metadataFallback) return {};
-      return sharePending(state, state.actionPending, key, async () => {
-        const body = source === "wy" && action === "musicPic" ? await requestSongMetadata(id, state) : await requestJson(endpoint, params, { state, action });
-        if (state.config.smartCache) writeCache(state.actions, key, body, Date.now() + CACHE_TTL);
-        return body;
-      });
-    };
-    return { requestAction: requestAction2, searchMetadata: searchMetadata2, resolve };
-  };
-  var resolutionImplementation = createResolutionCore();
-  var { requestAction, searchMetadata } = resolutionImplementation;
-  var resolutionCore = { resolve: resolutionImplementation.resolve };
-  var resolveUrl = async ({ source, quality, musicInfo }) => {
-    const id = getMusicId(source, musicInfo);
-    return resolutionCore.resolve({ source, quality, id, track: musicInfo });
-  };
-  var textFromValue = (value) => {
-    if (typeof value === "string") return value;
-    if (!isRecord(value)) return "";
-    for (const key of ["lyric", "text", "content"]) {
-      if (typeof value[key] === "string") return value[key];
-    }
-    return "";
-  };
-  var extractTextField = (body, names) => {
-    for (const container of [body, body?.data, body?.result]) {
-      if (!isRecord(container)) continue;
-      for (const name of names) {
-        const text = textFromValue(container[name]);
-        if (text) return text;
-      }
-    }
-    return "";
-  };
-  var buildActionRequest = (source, action, id) => {
-    const policy = getSourcePolicy(source);
-    const actionPolicy = policy.actions[action];
-    const params = {
-      [policy.identity.idParameter]: id,
-      ...actionPolicy.params
-    };
-    if (actionPolicy.request === "trackDetails") {
-      params[policy.playback.qualityParameter] = policy.playback.qualityValues.lq;
-      params.type = "json";
-    }
-    return {
-      endpoint: actionPolicy.endpoint ?? policy.playback.endpoint,
-      params
-    };
-  };
-  var getLyric = async ({ source, musicInfo }) => {
-    const id = getMusicId(source, musicInfo);
-    const body = await requestAction(source, "musicLyric", id);
-    return {
-      lyric: extractTextField(body, ["lyric", "lrc"]),
-      tlyric: extractTextField(body, ["tlyric", "tlrc", "translation"]),
-      rlyric: extractTextField(body, ["rlyric", "romalrc", "romanization"]),
-      awlyric: extractTextField(body, ["awlyric", "yrc", "qrc", "krc"])
-    };
-  };
-  var getCover = async ({ source, musicInfo }) => {
-    getSourcePolicy(source);
-    const supplied = [musicInfo?.cover, musicInfo?.picUrl, musicInfo?.album?.picUrl, musicInfo?.album?.cover].find((value) => typeof value === "string" && /^https?:\/\//i.test(value));
-    if (supplied) return { url: supplied };
-    const id = getMusicId(source, musicInfo);
-    const body = await requestAction(source, "musicPic", id);
-    const cover = extractTextField(body, [
-      "cover",
-      "coverUrl",
-      "pic",
-      "picUrl",
-      "albumCover"
-    ]);
-    return { url: /^https?:\/\//i.test(cover) ? cover : "" };
-  };
-  var createRuntimeAdapter = (runtime) => ({
-    register(metadata) {
-      runtime.register(metadata);
-    },
-    bind({ musicUrl, musicLyric, musicPic, musicSearch }) {
-      runtime.on("musicUrl", musicUrl);
-      runtime.on("musicLyric", musicLyric);
-      runtime.on("musicPic", musicPic);
-      runtime.on("musicSearch", musicSearch);
-    }
-  });
-  var runtimeAdapter = createRuntimeAdapter(splayer);
-  runtimeAdapter.register({
-    sources: Object.fromEntries(
-      Object.entries(SOURCE_POLICIES).map(([source, policy]) => [
-        source,
-        {
-          name: policy.name,
-          actions: ["musicUrl", "musicLyric", "musicPic", "musicSearch"],
-          qualities: QUALITY_NAMES
+      return sharePending(
+        state,
+        state.providers.chksz.actionPending,
+        key,
+        async () => {
+          const body = source === "wy" && action === "musicPic" ? await requestSongMetadata(id, state, context) : await requestJson(endpoint, params, {
+            ...context,
+            state,
+            action
+          });
+          if (state.config.smartCache)
+            writeCache(
+              state.providers.chksz.actions,
+              key,
+              body,
+              Date.now() + CACHE_TTL
+            );
+          return body;
         }
-      ])
-    ),
-    settings: [
-      {
-        key: API_KEY_SETTING,
-        type: "text",
-        label: "ChKSz API Key",
-        description: "\u4EC5\u4FDD\u5B58\u5728 SPlayer \u672C\u673A\u8BBE\u7F6E\u4E2D\uFF1B\u4E0D\u8981\u5206\u4EAB\u914D\u7F6E\u6587\u4EF6\u3002",
-        default: "",
-        placeholder: "chksz_..."
+      );
+    };
+    return { searchMetadata, requestAction, readActionCache, hasCachedSearch };
+  }
+
+  // src/providers/chksz/index.js
+  var chkszRedactionRules = [
+    { pattern: /chksz_[A-Za-z0-9._~-]+/gi, replacement: "chksz_[REDACTED]" }
+  ];
+  function createChkszProvider(runtime, sessions2, { probe: probe2 }) {
+    const client = createChkszClient(runtime, sessions2);
+    const playback = createPlayback(runtime, sessions2, { client, probe: probe2 });
+    const search = createSearch(runtime, sessions2, { client, playback });
+    const metadata = createMetadata(runtime, sessions2, { client, search });
+    return {
+      id: "chksz",
+      name: "ChKSz",
+      tier: "primary",
+      stages: ["same", "cross"],
+      supportedSources: Object.keys(SOURCE_POLICIES),
+      // The client owns account and platform-specific service tickets.
+      managesServiceBreakers: true,
+      redactionRules: chkszRedactionRules,
+      canFallback: (error) => isAccountError(error) || client.isUpstreamUnavailableError(error) || client.isUnavailableQualityError(error),
+      diagnoseFailure({ attempts, track, source }) {
+        const primary = attempts.filter(
+          (a) => a.providerId === "chksz" && a.error
+        );
+        let selected = primary.filter((a) => a.status === "error").at(-1)?.error ?? primary.at(-1)?.error;
+        const crossRan = attempts.some(
+          (a) => a.stage === "cross" && ["hit", "miss", "error"].includes(a.status)
+        );
+        const names = SOURCE_POLICIES[source].crossPlatform.sources.map((id) => SOURCE_POLICIES[id].name).join("\u3001");
+        if (crossRan && selected?.code === "CHKSZ_HTTP_404" && /quality level/i.test(selected.message))
+          selected = {
+            code: "CHKSZ_TRACK_UNAVAILABLE",
+            message: `\u5728 ${names} \u4E2D\u672A\u5339\u914D\u5230\u540C\u4E00\u9996\u6B4C\u300A${track.name}\u300B\u3002`
+          };
+        if (crossRan && primary.filter((a) => a.status === "error").length === 1 && /^CHKSZ_HTTP_50[234]$/.test(selected?.code ?? ""))
+          selected = {
+            code: "CHKSZ_CROSS_PLATFORM_UNAVAILABLE",
+            message: `${names} \u5404\u901A\u9053\u6682\u4E0D\u53EF\u7528\uFF0C\u4E0D\u4EE3\u8868\u6B4C\u66F2\u4E0D\u5B58\u5728\u3002`
+          };
+        return selected;
       },
-      {
-        key: CROSS_PLATFORM_SETTING,
-        type: "switch",
-        label: "\u4E3B\u6E20\u9053\u4E0D\u53EF\u7528\u65F6\u8DE8\u5E73\u53F0\u515C\u5E95",
-        description: "\u5F53\u524D\u6765\u6E90\u65E0\u7248\u6743\u6216\u4E0A\u6E38\u6545\u969C\u65F6\uFF0C\u6309\u6B4C\u540D\u3001\u6B4C\u624B\u548C\u65F6\u957F\u5728\u5176\u4ED6\u5E73\u53F0\u5339\u914D\u540C\u4E00\u9996\u6B4C\uFF0C\u518D\u4F7F\u7528\u76EE\u6807\u5E73\u53F0\u81EA\u5DF1\u7684 ID \u89E3\u6790\u3002\u6BCF\u6B21\u5339\u914D\u4F1A\u989D\u5916\u6D88\u8017 ChKSz \u989D\u5EA6\u3002",
-        default: true
+      createState: () => ({
+        responses: /* @__PURE__ */ new Map(),
+        metadata: /* @__PURE__ */ new Map(),
+        actions: /* @__PURE__ */ new Map(),
+        actionPending: /* @__PURE__ */ new Map(),
+        searchFailures: /* @__PURE__ */ new Map(),
+        unavailableTracks: /* @__PURE__ */ new Map()
+      }),
+      checkAvailability(state, task) {
+        if (task.capability === "cover" && task.source === "wy")
+          return { ok: true };
+        if (!state.apiKey)
+          return {
+            ok: false,
+            code: "CHKSZ_CONFIG_MISSING",
+            reason: "\u672A\u914D\u7F6E ChKSz API Key\uFF1B\u8BF7\u914D\u7F6E Key \u6216\u624B\u52A8\u5F00\u542F\u7B2C\u4E09\u65B9\u514D\u8D39\u515C\u5E95\u3002"
+          };
+        if (!/^chksz_[A-Za-z0-9._~-]+$/.test(state.apiKey))
+          return {
+            ok: false,
+            code: "CHKSZ_CONFIG_INVALID",
+            reason: "ChKSz API Key \u683C\u5F0F\u65E0\u6548\uFF1B\u8BF7\u914D\u7F6E\u6709\u6548 Key \u6216\u624B\u52A8\u5F00\u542F\u7B2C\u4E09\u65B9\u514D\u8D39\u515C\u5E95\u3002"
+          };
+        if (task.stage === "same" && task.capability === "resolveUrl" && playback.hasCachedPlayback(state, task.source, task.id, task.quality))
+          return { ok: true };
+        if (["lyric", "cover"].includes(task.capability) && metadata.readActionCache(
+          state,
+          task.source,
+          task.capability === "lyric" ? "musicLyric" : "musicPic",
+          task.id
+        ))
+          return { ok: true };
+        if (task.capability === "search" && metadata.hasCachedSearch(state, task))
+          return { ok: true };
+        const account = state.breaker.inspect("chksz:account");
+        if (account.openUntil > Date.now() || account.state === "half-open")
+          return {
+            ok: false,
+            cooldown: true,
+            code: "CHKSZ_RATE_LIMITED",
+            reason: `ChKSz \u8D26\u6237\u8BF7\u6C42\u53D7\u9650\uFF1A\u8BF7\u5728 ${remainingSeconds(account.openUntil)} \u79D2\u540E\u518D\u8BD5\u3002`
+          };
+        if (task.stage === "same" && task.capability === "resolveUrl") {
+          const until = state.breaker.inspect(
+            `chksz:${task.source}:playback`
+          ).openUntil;
+          if (until > Date.now())
+            return {
+              ok: false,
+              cooldown: true,
+              code: "CHKSZ_CHANNEL_COOLDOWN",
+              reason: `${SOURCE_POLICIES[task.source].name}\u4E0A\u6E38\u901A\u9053\u51B7\u5374\u4E2D\uFF08${remainingSeconds(until)} \u79D2\uFF09\uFF0C\u672A\u53D1\u8D77\u8BF7\u6C42\u3002`
+            };
+        }
+        return { ok: true };
       },
-      {
-        key: JIANBIN_SETTING,
-        type: "switch",
-        label: "\u714E\u997C\u514D\u8D39\u6E90\u515C\u5E95",
-        description: "\u5F00\u542F\u540E\uFF0C\u4E3B\u6E20\u9053\u65E0\u7248\u6743\u6216\u4E0A\u6E38\u6545\u969C\u65F6\u5411\u7B2C\u4E09\u65B9\u714E\u997C\uFF08jbsou.cn\uFF09\u53D1\u9001\u6B4C\u66F2 ID \u6216\u6B4C\u540D\u4EE5\u67E5\u627E\u514D\u8D39\u6E90\u3002\u4E0D\u6D88\u8017 ChKSz \u989D\u5EA6\uFF0C\u97F3\u8D28\u4E0A\u9650\u7EA6 320k mp3\uFF1B\u4ECD\u9700\u914D\u7F6E ChKSz API Key\u3002",
-        default: false
+      classifyError(error) {
+        if (isTerminalError(error)) return "terminal";
+        return isAccountError(error) || client.isUpstreamUnavailableError(error) ? "service" : "candidate";
       },
-      {
-        key: DIRECT_SEARCH_SETTING,
-        type: "switch",
-        label: "ChKSz \u641C\u7D22\u4E0D\u53EF\u7528\u65F6\u6539\u7528 QQ \u97F3\u4E50\u516C\u5F00\u641C\u7D22",
-        description: "ChKSz \u7684 QQ \u97F3\u4E50\u641C\u7D22\u8FD4\u56DE 404\u30015xx \u6216\u6CA1\u6709\u7ED3\u679C\u65F6\uFF0C\u6539\u7528 QQ \u97F3\u4E50\u516C\u5F00\u641C\u7D22\u63A5\u53E3\u627E\u540C\u4E00\u9996\u6B4C\u7684 mid\uFF0C\u518D\u4EA4\u7ED9 ChKSz \u6309 mid \u89E3\u6790\u3002\u516C\u5F00\u641C\u7D22\u4E0D\u6D88\u8017 ChKSz \u989D\u5EA6\u3002",
-        default: true
-      },
-      {
-        key: "smartCache",
-        type: "switch",
-        label: "\u667A\u80FD\u8BF7\u6C42\u590D\u7528",
-        description: "\u5408\u5E76\u76F8\u540C\u64AD\u653E\u8BF7\u6C42\uFF1B\u7F13\u5B58\u660E\u786E\u6709\u6548\u7684\u5730\u5740\u4E0E\u641C\u7D22\u7ED3\u679C\uFF0C\u77ED\u6682\u8DF3\u8FC7\u4E0D\u53EF\u7528\u97F3\u8D28\u3002\u4EC5\u4FDD\u5B58\u5728\u5185\u5B58\uFF0C\u5207\u6362\u914D\u7F6E\u4F1A\u6E05\u7A7A\u3002",
-        default: true
-      },
-      {
-        key: "playableFirst",
-        type: "switch",
-        label: "\u53EF\u64AD\u653E\u4F18\u5148\uFF08\u6BCD\u5E26\u6863\u7559\u5230\u6700\u540E\uFF09",
-        description: "\u9ED8\u8BA4\u6BCD\u5E26\u4F18\u5148\uFF0C\u62FF\u6700\u597D\u7684\u97F3\u8D28\u3002\u7F51\u7EDC\u6216\u8BBE\u5907\u5403\u4E0D\u4E0B 46\u2013150MB \u7684\u6BCD\u5E26\u6587\u4EF6\u65F6\u6253\u5F00\uFF1A\u6539\u4E3A\u5148\u53D6 hires\u3001\u65E0\u635F\u7B49\u901A\u7528\u6863\u4F4D\uFF0C\u628A\u7F51\u6613\u4E91\u7684\u6BCD\u5E26/\u97F3\u6548\u6863\u6392\u5230\u6700\u540E\u3002",
-        default: false
-      },
-      {
-        key: "verifyDelivery",
-        type: "switch",
-        label: "\u4EA4\u4ED8\u4F53\u68C0\uFF08\u8FD4\u56DE\u524D\u9A8C\u8BC1\u5730\u5740\u80FD\u62C9\u6D41\uFF09",
-        description: "\u62FF\u5230\u64AD\u653E\u5730\u5740\u540E\u5148\u53D6\u524D\u51E0\u4E2A\u5B57\u8282\u786E\u8BA4\u53EF\u8BBF\u95EE\uFF0C\u5730\u5740\u88AB\u62D2\u6216\u6253\u4E0D\u5F00\u65F6\u81EA\u52A8\u6539\u7528\u4E0B\u4E00\u6863\u3002\u8FD9\u662F CDN \u8BF7\u6C42\uFF0C\u4E0D\u6D88\u8017 ChKSz \u989D\u5EA6\u3002",
-        default: true
-      },
-      {
-        key: "economyMode",
-        type: "switch",
-        label: "\u7701\u914D\u989D\u6A21\u5F0F\uFF08\u51CF\u5C11\u97F3\u8D28\u4E0E\u5019\u9009\u63A2\u6D4B\uFF09",
-        description: "\u53EA\u5C1D\u8BD5\u76EE\u6807\u97F3\u8D28\u548C\u6807\u51C6\u97F3\u8D28\uFF1B\u8DE8\u5E73\u53F0\u6BCF\u4E2A\u5E73\u53F0\u53EA\u63A2\u6D4B\u4E00\u4E2A\u5019\u9009\u3001\u6700\u591A\u56DB\u6B21\u8BF7\u6C42\u3002\u53EF\u80FD\u9519\u8FC7\u4E2D\u95F4\u97F3\u8D28\u6216\u53EF\u64AD\u7248\u672C\u3002",
-        default: false
-      },
-      {
-        key: "metadataFallback",
-        type: "switch",
-        label: "\u5141\u8BB8\u4E3A\u6B4C\u8BCD\u548C\u5C01\u9762\u989D\u5916\u8BF7\u6C42",
-        description: "\u5173\u95ED\u540E\u4EC5\u8FD4\u56DE\u5DF2\u6709\u7F13\u5B58\u4E2D\u7684\u6B4C\u8BCD\u3001\u5C01\u9762\uFF0C\u4E0D\u4E3A\u8FD9\u4E9B\u52A8\u4F5C\u5355\u72EC\u8C03\u7528 ChKSz\u3002",
-        default: true
+      capabilities: {
+        resolveUrl(task, ctx) {
+          return client.withBreakerOutcome(
+            ctx,
+            async (scoped) => {
+              if (task.stage === "cross")
+                return search.resolveAcrossPlatforms(
+                  SOURCE_POLICIES[task.source],
+                  task.quality,
+                  task.track,
+                  scoped.deadline,
+                  scoped.state,
+                  scoped.primaryError,
+                  scoped.globalBudget,
+                  scoped.breakerScope
+                );
+              const cooling = [
+                "chksz:account",
+                `chksz:${task.source}:playback`
+              ].some((id) => {
+                const channel = ctx.state.breaker.inspect(id);
+                return channel.openUntil > Date.now() || channel.state === "half-open";
+              });
+              if (cooling && playback.hasCachedPlayback(
+                ctx.state,
+                task.source,
+                task.id,
+                task.quality
+              ))
+                scoped.cacheOnly = true;
+              const resolution = await playback.resolveOnPlatform(
+                task.source,
+                task.quality,
+                task.id,
+                scoped
+              );
+              scoped.breakerScope.acceptedSource = task.source;
+              runtime.log.info(
+                `\u300A${task.track.name || task.id}\u300B\u5DF2\u7531${SOURCE_POLICIES[task.source].name}\u89E3\u6790\uFF0C\u4EA4\u4ED8\u97F3\u8D28 ${resolution.result.quality}\u3002`
+              );
+              return resolution.result;
+            },
+            (result) => Boolean(result?.url)
+          );
+        },
+        search: (task, ctx) => client.withBreakerOutcome(
+          ctx,
+          async (scoped) => {
+            const result = await metadata.searchMetadata(task, scoped);
+            scoped.breakerScope.acceptedSource = task.source;
+            return result;
+          },
+          (result) => Boolean(result?.list?.length)
+        ),
+        lyric(task, ctx) {
+          return client.withBreakerOutcome(
+            ctx,
+            async (scoped) => {
+              const body = await metadata.requestAction(
+                task.source,
+                "musicLyric",
+                task.id,
+                scoped
+              );
+              scoped.breakerScope.acceptedSource = task.source;
+              return {
+                lyric: extractTextField(body, ["lyric", "lrc"]),
+                tlyric: extractTextField(body, ["tlyric", "tlrc", "translation"]),
+                rlyric: extractTextField(body, [
+                  "rlyric",
+                  "romalrc",
+                  "romanization"
+                ]),
+                awlyric: extractTextField(body, ["awlyric", "yrc", "qrc", "krc"])
+              };
+            },
+            (result) => Boolean(result?.lyric || result?.awlyric)
+          );
+        },
+        cover(task, ctx) {
+          return client.withBreakerOutcome(
+            ctx,
+            async (scoped) => {
+              const body = await metadata.requestAction(
+                task.source,
+                "musicPic",
+                task.id,
+                scoped
+              );
+              scoped.breakerScope.acceptedSource = task.source;
+              const cover = extractTextField(body, [
+                "cover",
+                "coverUrl",
+                "pic",
+                "picUrl",
+                "albumCover"
+              ]);
+              return { url: /^https?:\/\//i.test(cover) ? cover : "" };
+            },
+            (result) => Boolean(result?.url)
+          );
+        }
       }
-    ]
-  });
-  runtimeAdapter.bind({
-    musicUrl: resolveUrl,
-    musicLyric: getLyric,
-    musicPic: getCover,
-    musicSearch: searchMetadata
-  });
+    };
+  }
+
+  // src/providers/jianbin/index.js
+  var jianbinRedactionRules = [
+    { pattern: /(mk_visit=)[^;\s]+/gi, replacement: "$1[REDACTED]" }
+  ];
+  function createJianbinProvider(runtime, sessions2, { probe: probe2 }) {
+    const { assertCurrentSession } = sessions2;
+    const requestWithTimeout2 = (url, options, code) => requestWithTimeout(runtime, url, options, code);
+    const { probeDelivery } = probe2;
+    const isFallbackTermination = isTerminalError;
+    const logFallbackCandidateFailure = (provider, id, error) => runtime.log.warn(
+      `${provider.name}\u5019\u9009\uFF08${id}\uFF09\u4E0D\u53EF\u7528\uFF1A${redactSensitiveData(error?.message ?? error)}`
+    );
+    const JIANBIN_BASE_URL = "https://www.jbsou.cn/";
+    const JIANBIN_CHANNEL_KEY = "jianbin";
+    const JIANBIN_CACHE_VERSION = "jianbin:v1";
+    const JIANBIN_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+    const JIANBIN_REQUEST_BUDGET = 6;
+    const JIANBIN_SAME_TYPE_DEADLINE = 4e3;
+    const JIANBIN_CROSS_TYPE_DEADLINE = 6e3;
+    const JIANBIN_BOOTSTRAP_TIMEOUT = 4e3;
+    const JIANBIN_SEARCH_TIMEOUT = 5e3;
+    const JIANBIN_SIGN_TTL_SECONDS = 1700;
+    const JIANBIN_EXPIRY_MARGIN = 6e4;
+    const JIANBIN_COOKIE_TTL = 11 * 60 * 6e4 + 55 * 6e4;
+    const JIANBIN_COOKIE_PATTERN = /document\.cookie\s*=\s*["']mk_visit=([A-Za-z0-9_-]+);/;
+    const JIANBIN_BOOTSTRAP_FAILED_ERROR = "JIANBIN_BOOTSTRAP_FAILED";
+    const JIANBIN_FORBIDDEN_ERROR = "JIANBIN_FORBIDDEN";
+    const JIANBIN_NETWORK_ERROR = "JIANBIN_NETWORK_ERROR";
+    const JIANBIN_INVALID_RESPONSE_ERROR = "JIANBIN_INVALID_RESPONSE";
+    const JIANBIN_INVALID_CANDIDATE_ERROR = "JIANBIN_INVALID_CANDIDATE";
+    const JIANBIN_DELIVERY_UNUSABLE_ERROR = "JIANBIN_DELIVERY_UNUSABLE";
+    const JIANBIN_BUDGET_EXHAUSTED_ERROR = "JIANBIN_BUDGET_EXHAUSTED";
+    const JIANBIN_NOT_FOUND_ERROR = "JIANBIN_NOT_FOUND";
+    const JIANBIN_API_TYPES = {
+      netease: "wy",
+      qq: "qq",
+      kugou: "kg",
+      kuwo: "kw"
+    };
+    const JIANBIN_POLICIES = {
+      wy: {
+        name: "\u714E\u997C\xB7\u7F51\u6613\u4E91",
+        searchType: "netease",
+        idPattern: /^\d+$/,
+        crossTypes: ["kuwo", "qq", "kugou"]
+      },
+      tx: {
+        name: "\u714E\u997C\xB7QQ \u97F3\u4E50",
+        searchType: "qq",
+        idPattern: /^[A-Za-z0-9]{8,20}$/,
+        crossTypes: ["kuwo", "netease", "kugou"]
+      },
+      kg: {
+        name: "\u714E\u997C\xB7\u9177\u72D7",
+        searchType: "kugou",
+        idPattern: /^[0-9A-Fa-f]{32}$/,
+        crossTypes: ["kuwo", "netease", "qq"]
+      }
+    };
+    const createJianbinState = () => ({
+      cookie: null,
+      cookiePending: null,
+      responses: /* @__PURE__ */ new Map()
+    });
+    const jianbinState = (state) => state.providers[JIANBIN_CHANNEL_KEY] ??= createJianbinState();
+    const jianbinCacheId = (searchType, songid) => `${JIANBIN_CACHE_VERSION}:${searchType}:${songid}`;
+    const readJianbinCached = (state, searchType, songid) => state.config.smartCache ? readCache(
+      state.providers.jianbin.responses,
+      jianbinCacheId(searchType, songid)
+    ) : void 0;
+    const writeJianbinCached = (state, searchType, songid, resolution) => {
+      if (!state.config.smartCache) return;
+      writeCache(
+        state.providers.jianbin.responses,
+        jianbinCacheId(searchType, songid),
+        resolution,
+        Math.min(resolution.expire - URL_EXPIRY_MARGIN, Date.now() + CACHE_TTL)
+      );
+    };
+    const isJianbinBudgetError = (error) => error?.code === JIANBIN_BUDGET_EXHAUSTED_ERROR;
+    const isJianbinForbidden = (error) => error?.code === "JIANBIN_HTTP_403" || Number(error?.status) === 403;
+    const isJianbinServiceError = (error) => {
+      const code = String(error?.code ?? "");
+      if (code === JIANBIN_BOOTSTRAP_FAILED_ERROR || code === JIANBIN_FORBIDDEN_ERROR || code === JIANBIN_NETWORK_ERROR || code === JIANBIN_INVALID_RESPONSE_ERROR) {
+        return true;
+      }
+      const status = Number(
+        /^JIANBIN_HTTP_(\d+)$/.exec(code)?.[1] ?? error?.status ?? 0
+      );
+      return status === 429 || status >= 500;
+    };
+    const spendJianbin = (ctx) => {
+      if (Date.now() >= ctx.deadline) {
+        throw pluginError(
+          "CHKSZ_RESOLUTION_TIMEOUT",
+          "SPlayer \u64AD\u653E\u5730\u5740\u89E3\u6790\u5DF2\u8FBE\u5230\u65F6\u95F4\u4E0A\u9650\u3002"
+        );
+      }
+      if (ctx.budget.remaining <= 0 || Date.now() >= ctx.budget.deadline || Date.now() >= ctx.stageDeadline) {
+        throw pluginError(
+          JIANBIN_BUDGET_EXHAUSTED_ERROR,
+          "\u714E\u997C\u514D\u8D39\u6E90\u515C\u5E95\u5DF2\u8FBE\u5230\u8BF7\u6C42\u6216\u65F6\u95F4\u4E0A\u9650\u3002"
+        );
+      }
+      ctx.budget.remaining -= 1;
+      spendBudget(ctx.globalBudget);
+    };
+    const jianbinTimeout = (stepTimeout, ctx) => {
+      const remaining = Math.min(
+        ctx.stageDeadline - Date.now(),
+        ctx.deadline - Date.now(),
+        ctx.budget.deadline - Date.now()
+      );
+      return Math.max(1, Math.min(stepTimeout, remaining));
+    };
+    const throwJianbinFailure = (code, error, timeout) => {
+      if (isHostCancellationError(error)) {
+        const hostCode = typeof error?.code === "string" && error.code ? error.code : "PLUGIN_CANCELLED";
+        throw pluginError(
+          hostCode,
+          redactSensitiveData(error?.message ?? "SPlayer \u5DF2\u53D6\u6D88\u8BF7\u6C42\u3002")
+        );
+      }
+      if (isTerminalError(error)) throw error;
+      if (isHostRequestTimeoutError(error) || isRequestTimeoutError(error)) {
+        throw pluginError(code, `\u714E\u997C\u8BF7\u6C42\u8D85\u65F6\uFF08${timeout} \u6BEB\u79D2\uFF09\u3002`);
+      }
+      throw pluginError(
+        code,
+        `\u714E\u997C\u8BF7\u6C42\u5931\u8D25\uFF1A${redactSensitiveData(error?.message ?? error)}`
+      );
+    };
+    const jianbinHttpError = (response, { bootstrap = false } = {}) => {
+      const status = Number(response?.status) || 0;
+      const error = pluginError(
+        bootstrap ? JIANBIN_BOOTSTRAP_FAILED_ERROR : `JIANBIN_HTTP_${status || "ERROR"}`,
+        bootstrap ? `\u714E\u997C\u9996\u9875\u8FD4\u56DE HTTP ${status}\uFF0C\u65E0\u6CD5\u83B7\u53D6 mk_visit\u3002` : `\u714E\u997C\u8BF7\u6C42\u5931\u8D25\uFF08HTTP ${status}\uFF09\u3002`
+      );
+      error.status = status;
+      const seconds = parseRetryAfterSeconds(
+        getHeader(response?.headers, "retry-after")
+      );
+      if (seconds > 0) error.retryAfterSeconds = seconds;
+      return error;
+    };
+    const waitForJianbinCookie = async (pending, ctx) => {
+      const timeout = jianbinTimeout(JIANBIN_BOOTSTRAP_TIMEOUT, ctx);
+      let timer;
+      try {
+        return await Promise.race([
+          pending,
+          new Promise((_, reject) => {
+            timer = setTimeout(() => {
+              reject(
+                Date.now() >= ctx.deadline ? pluginError(
+                  "CHKSZ_RESOLUTION_TIMEOUT",
+                  "SPlayer \u64AD\u653E\u5730\u5740\u89E3\u6790\u5DF2\u8FBE\u5230\u65F6\u95F4\u4E0A\u9650\u3002"
+                ) : pluginError(
+                  JIANBIN_BUDGET_EXHAUSTED_ERROR,
+                  "\u714E\u997C\u514D\u8D39\u6E90\u515C\u5E95\u5DF2\u8FBE\u5230\u8BF7\u6C42\u6216\u65F6\u95F4\u4E0A\u9650\u3002"
+                )
+              );
+            }, timeout);
+          })
+        ]);
+      } finally {
+        if (timer !== void 0) clearTimeout(timer);
+      }
+    };
+    const bootstrapJianbinCookie = async (state, ctx) => {
+      assertCurrentSession(state);
+      const jianbin = jianbinState(state);
+      if (jianbin.cookie && jianbin.cookie.until > Date.now()) {
+        return jianbin.cookie.value;
+      }
+      spendJianbin(ctx);
+      const initiated = !jianbin.cookiePending;
+      if (initiated) {
+        const pending = (async () => {
+          assertCurrentSession(state);
+          let response;
+          try {
+            response = await requestWithTimeout2(JIANBIN_BASE_URL, {
+              method: "GET",
+              headers: {
+                Referer: JIANBIN_BASE_URL,
+                "User-Agent": JIANBIN_USER_AGENT
+              },
+              responseType: "text",
+              timeout: JIANBIN_BOOTSTRAP_TIMEOUT
+            });
+          } catch (error) {
+            throwJianbinFailure(
+              JIANBIN_BOOTSTRAP_FAILED_ERROR,
+              error,
+              JIANBIN_BOOTSTRAP_TIMEOUT
+            );
+          }
+          assertCurrentSession(state);
+          const status = Number(response?.status) || 0;
+          if (status < 200 || status >= 300)
+            throw jianbinHttpError(response, { bootstrap: true });
+          const text = typeof response?.body === "string" ? response.body : "";
+          const match = JIANBIN_COOKIE_PATTERN.exec(text);
+          if (!match) {
+            throw pluginError(
+              JIANBIN_BOOTSTRAP_FAILED_ERROR,
+              "\u714E\u997C\u9996\u9875\u6CA1\u6709\u8FD4\u56DE mk_visit Cookie\u3002"
+            );
+          }
+          jianbin.cookie = {
+            value: match[1],
+            until: Date.now() + JIANBIN_COOKIE_TTL
+          };
+          return match[1];
+        })().finally(() => {
+          if (jianbin.cookiePending === pending) jianbin.cookiePending = null;
+        });
+        jianbin.cookiePending = pending;
+      }
+      try {
+        const cookie = await waitForJianbinCookie(jianbin.cookiePending, ctx);
+        assertCurrentSession(state);
+        return cookie;
+      } catch (error) {
+        if (!initiated && isHostCancellationError(error))
+          return bootstrapJianbinCookie(state, ctx);
+        throw error;
+      }
+    };
+    const jianbinResponseBody = (response) => {
+      const status = Number(response?.status) || 0;
+      if (status < 200 || status >= 300) {
+        throw jianbinHttpError(response);
+      }
+      const body = parseLooseJson(response?.body);
+      if (!isRecord(body)) {
+        throw pluginError(
+          JIANBIN_INVALID_RESPONSE_ERROR,
+          "\u714E\u997C\u8FD4\u56DE\u7684\u4E0D\u662F\u6709\u6548 JSON \u5BF9\u8C61\u3002"
+        );
+      }
+      const code = Number(body.code);
+      if (code === 403) {
+        const error = pluginError("JIANBIN_HTTP_403", "\u714E\u997C\u62D2\u7EDD\u8BBF\u95EE\uFF08403\uFF09\u3002");
+        error.status = 403;
+        throw error;
+      }
+      if (code === 404) {
+        throw pluginError(JIANBIN_NOT_FOUND_ERROR, "\u714E\u997C\u6CA1\u6709\u627E\u5230\u76F8\u5173\u4FE1\u606F\u3002");
+      }
+      if (code !== 200) {
+        throw pluginError(
+          JIANBIN_INVALID_RESPONSE_ERROR,
+          `\u714E\u997C\u8FD4\u56DE\u9519\u8BEF\u7801 ${Number.isFinite(code) ? code : "invalid"}\u3002`
+        );
+      }
+      return body;
+    };
+    const jianbinRequest = async (body, state, ctx, kind) => {
+      assertCurrentSession(state);
+      const cookie = await bootstrapJianbinCookie(state, ctx);
+      assertCurrentSession(state);
+      spendJianbin(ctx);
+      const stepTimeout = kind === "bootstrap" ? JIANBIN_BOOTSTRAP_TIMEOUT : JIANBIN_SEARCH_TIMEOUT;
+      const timeout = jianbinTimeout(stepTimeout, ctx);
+      let response;
+      try {
+        response = await requestWithTimeout2(JIANBIN_BASE_URL, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            Referer: JIANBIN_BASE_URL,
+            "User-Agent": JIANBIN_USER_AGENT,
+            // 站点仅对 XHR 形态的 POST 返回 JSON；缺少该头时返回 200 HTML。
+            "X-Requested-With": "XMLHttpRequest",
+            Cookie: `mk_visit=${cookie}`
+          },
+          body,
+          responseType: "json",
+          timeout
+        });
+      } catch (error) {
+        throwJianbinFailure(JIANBIN_NETWORK_ERROR, error, timeout);
+      }
+      assertCurrentSession(state);
+      try {
+        return jianbinResponseBody(response);
+      } catch (error) {
+        if (isJianbinForbidden(error)) error.jianbinCookie = cookie;
+        throw error;
+      }
+    };
+    const jianbinCandidates = (body) => {
+      const list = body?.data;
+      if (!Array.isArray(list)) {
+        throw pluginError(
+          JIANBIN_INVALID_RESPONSE_ERROR,
+          "\u714E\u997C\u8FD4\u56DE\u7684\u6B4C\u66F2\u5217\u8868\u7ED3\u6784\u65E0\u6548\u3002"
+        );
+      }
+      return list.filter(isRecord).map((item) => ({
+        name: textOrEmpty(item.name),
+        singer: textOrEmpty(item.artist),
+        songid: typeof item.songid === "string" ? textOrEmpty(item.songid) : typeof item.songid === "number" && Number.isFinite(item.songid) ? String(item.songid) : "",
+        url: textOrEmpty(item.url)
+      })).filter((item) => item.name && item.songid && item.url);
+    };
+    const jianbinSearchByType = async (type, filter, input, state, ctx) => {
+      const body = `input=${encodeURIComponent(input)}&filter=${filter}&type=${type}&page=1`;
+      try {
+        return jianbinCandidates(
+          await jianbinRequest(body, state, ctx, "search")
+        );
+      } catch (error) {
+        if (error?.code === JIANBIN_NOT_FOUND_ERROR) {
+          runtime.log.debug(`\u714E\u997C\u641C\u7D22\u65E0\u7ED3\u679C\uFF1A${type} ${filter} ${input}`);
+          return [];
+        }
+        if (!isJianbinForbidden(error)) throw error;
+        if (ctx.forbiddenRetried) {
+          throw pluginError(
+            JIANBIN_FORBIDDEN_ERROR,
+            "\u714E\u997C\u62D2\u7EDD\u8BBF\u95EE\uFF08HTTP 403\uFF09\uFF0C\u5237\u65B0 mk_visit \u4E00\u6B21\u540E\u4ECD\u88AB\u62D2\u7EDD\u3002"
+          );
+        }
+        ctx.forbiddenRetried = true;
+        const jianbin = jianbinState(state);
+        if (jianbin.cookie?.value === error.jianbinCookie) jianbin.cookie = null;
+        try {
+          return jianbinCandidates(
+            await jianbinRequest(body, state, ctx, "search")
+          );
+        } catch (retryError) {
+          if (!isJianbinForbidden(retryError)) throw retryError;
+          throw pluginError(
+            JIANBIN_FORBIDDEN_ERROR,
+            "\u714E\u997C\u62D2\u7EDD\u8BBF\u95EE\uFF08HTTP 403\uFF09\uFF0C\u5237\u65B0 mk_visit \u4E00\u6B21\u540E\u4ECD\u88AB\u62D2\u7EDD\u3002"
+          );
+        }
+      }
+    };
+    const jianbinLookupById = async (searchType, id, state, ctx) => {
+      const candidates = await jianbinSearchByType(
+        searchType,
+        "id",
+        id,
+        state,
+        ctx
+      );
+      const hits = candidates.filter(
+        (candidate) => candidate.songid === id && candidate.name
+      );
+      if (!hits.length) {
+        runtime.log.warn(`\u714E\u997C ID \u76F4\u67E5\u6CA1\u6709\u8FD4\u56DE ${id} \u5BF9\u5E94\u7684\u6B4C\u66F2\u3002`);
+      }
+      return hits;
+    };
+    const jianbinResolveCandidate = (candidate, apiType) => {
+      const raw = textOrEmpty(candidate?.url);
+      let url;
+      try {
+        url = new URL(raw, JIANBIN_BASE_URL);
+      } catch {
+        throw pluginError(
+          JIANBIN_INVALID_CANDIDATE_ERROR,
+          "\u714E\u997C\u8FD4\u56DE\u7684\u64AD\u653E\u5730\u5740\u4E0D\u662F\u6709\u6548 URL\u3002"
+        );
+      }
+      const params = url.searchParams;
+      const t = Number(params.get("t"));
+      const valid = url.protocol === "https:" && url.host === "www.jbsou.cn" && url.pathname === "/api.php" && params.get("get") === "url" && params.get("type") === JIANBIN_API_TYPES[apiType] && params.get("id") === candidate.songid && Boolean(params.get("sign")) && Number.isInteger(t) && t > 0;
+      if (!valid) {
+        throw pluginError(
+          JIANBIN_INVALID_CANDIDATE_ERROR,
+          `\u714E\u997C\u8FD4\u56DE\u7684\u64AD\u653E\u5730\u5740\u4E0D\u7B26\u5408\u9884\u671F\uFF08${redactSensitiveData(raw)}\uFF09\u3002`
+        );
+      }
+      return {
+        url: url.toString(),
+        expire: (t + JIANBIN_SIGN_TTL_SECONDS) * 1e3 - JIANBIN_EXPIRY_MARGIN,
+        quality: "hq"
+      };
+    };
+    const jianbinMatchesTrack = async (searchType, track, state, ctx) => {
+      const title = textOrEmpty(track.name).slice(0, SEARCH_KEYWORD_MAX_LENGTH);
+      if (!title || !splitArtists(track.singer).length) return [];
+      const candidates = await jianbinSearchByType(
+        searchType,
+        "name",
+        title,
+        state,
+        ctx
+      );
+      return candidates.filter(
+        (candidate) => trackMatcher.score(track, candidate, { requireSinger: true }) === 2
+      );
+    };
+    const resolveJianbinCandidates = async (candidates, searchType, state, ctx) => {
+      const limit = state.config.economyMode ? 1 : CROSS_PLATFORM_MAX_CANDIDATES;
+      let attempted = 0;
+      for (const candidate of candidates) {
+        try {
+          const resolution = jianbinResolveCandidate(candidate, searchType);
+          if (attempted >= limit) break;
+          attempted += 1;
+          const cached = readJianbinCached(state, searchType, candidate.songid);
+          if (cached) {
+            runtime.log.debug(`\u714E\u997C\u590D\u7528\u7F13\u5B58\uFF1A${searchType} ${candidate.songid}`);
+            return { ...cached };
+          }
+          if (state.config.verifyDelivery) {
+            if (readCache(state.probes, resolution.url) === void 0)
+              spendJianbin(ctx);
+            const unusable = await probeDelivery(
+              resolution.url,
+              state,
+              Math.min(ctx.stageDeadline, ctx.deadline),
+              { strict: true }
+            );
+            if (unusable)
+              throw pluginError(JIANBIN_DELIVERY_UNUSABLE_ERROR, unusable);
+          }
+          writeJianbinCached(state, searchType, candidate.songid, resolution);
+          runtime.log.debug(`\u714E\u997C ${searchType} \u547D\u4E2D\u5019\u9009 ${candidate.songid}\u3002`);
+          return resolution;
+        } catch (error) {
+          if (isFallbackTermination(error) || isJianbinBudgetError(error) || isJianbinServiceError(error)) {
+            throw error;
+          }
+          logFallbackCandidateFailure(jianbinProvider, candidate.songid, error);
+        }
+      }
+      return null;
+    };
+    const resolveJianbinSameType = async (policy, track, id, state, ctx) => {
+      ctx.stageDeadline = Math.min(
+        ctx.deadline,
+        Date.now() + JIANBIN_SAME_TYPE_DEADLINE
+      );
+      const { searchType } = policy;
+      if (policy.idPattern.test(String(id))) {
+        const cached = readJianbinCached(state, searchType, String(id));
+        if (cached) {
+          runtime.log.debug(`\u714E\u997C\u590D\u7528\u7F13\u5B58\uFF1A${searchType} ${id}`);
+          return { ...cached };
+        }
+        return resolveJianbinCandidates(
+          await jianbinLookupById(searchType, String(id), state, ctx),
+          searchType,
+          state,
+          ctx
+        );
+      }
+      return resolveJianbinCandidates(
+        await jianbinMatchesTrack(searchType, track, state, ctx),
+        searchType,
+        state,
+        ctx
+      );
+    };
+    const resolveJianbinCrossType = async (policy, track, state, ctx) => {
+      ctx.stageDeadline = Math.min(
+        ctx.deadline,
+        Date.now() + JIANBIN_CROSS_TYPE_DEADLINE
+      );
+      for (const searchType of policy.crossTypes) {
+        const result = await resolveJianbinCandidates(
+          await jianbinMatchesTrack(searchType, track, state, ctx),
+          searchType,
+          state,
+          ctx
+        );
+        if (result) return result;
+      }
+      return null;
+    };
+    const jianbinProvider = {
+      id: JIANBIN_CHANNEL_KEY,
+      name: "\u714E\u997C",
+      tier: "thirdParty",
+      stages: ["same", "cross"],
+      supportedSources: Object.keys(JIANBIN_POLICIES),
+      createState: createJianbinState,
+      redactionRules: jianbinRedactionRules,
+      checkAvailability: () => ({ ok: true }),
+      classifyError: (error) => isTerminalError(error) ? "terminal" : isJianbinServiceError(error) ? "service" : "candidate",
+      capabilities: {
+        async resolveUrl(task, context) {
+          const { state } = context;
+          const ctx = context.private.get(JIANBIN_CHANNEL_KEY) ?? {
+            state,
+            deadline: context.deadline,
+            stageDeadline: context.deadline,
+            globalBudget: context.globalBudget,
+            budget: {
+              remaining: state.config.economyMode ? 3 : JIANBIN_REQUEST_BUDGET,
+              deadline: context.deadline
+            },
+            forbiddenRetried: false
+          };
+          context.private.set(JIANBIN_CHANNEL_KEY, ctx);
+          const policy = JIANBIN_POLICIES[task.source];
+          const result = task.stage === "same" ? await resolveJianbinSameType(
+            policy,
+            task.track,
+            task.id,
+            state,
+            ctx
+          ) : await resolveJianbinCrossType(policy, task.track, state, ctx);
+          if (result)
+            runtime.log.info(
+              `\u300A${task.track.name || task.id}\u300B\u5DF2\u7531\u714E\u997C\u514D\u8D39\u6E90\u89E3\u6790\uFF08\u6765\u6E90 ${task.source}\uFF09\uFF0C\u4EA4\u4ED8\u97F3\u8D28 ${result.quality}\u3002`
+            );
+          return result;
+        }
+      }
+    };
+    return jianbinProvider;
+  }
+
+  // src/providers/registry.js
+  var createDefaultProviders = (runtime, sessions2, shared) => {
+    registerRedactionRules([...chkszRedactionRules, ...jianbinRedactionRules]);
+    return validateProviders([
+      createChkszProvider(runtime, sessions2, shared),
+      createJianbinProvider(runtime, sessions2, shared)
+    ]);
+  };
+
+  // src/index.js
+  var providers = [];
+  var sessions = createSessions(splayer, providers);
+  var probe = createProbe(splayer, sessions);
+  providers.push(...createDefaultProviders(splayer, sessions, { probe }));
+  bindRouter(splayer, createRouter({ runtime: splayer, sessions, providers }));
 })();

@@ -459,7 +459,7 @@ test("rejects jianbin candidates whose title artist or version marker differs", 
     await assert.rejects(
       host.handlers.musicUrl(song(track)),
       (error) =>
-        error.code === "CHKSZ_TRACK_UNAVAILABLE" && error.message.includes("煎饼免费源已尝试"),
+        error.code === "CHKSZ_TRACK_UNAVAILABLE" && error.attempts.some((a) => a.providerId === "jianbin" && a.status === "miss"),
     );
     assert.equal(host.deliveryProbes.length, 0, "被拒候选不得进入交付体检");
   }
@@ -594,10 +594,10 @@ test("keeps chksz cross-platform behavior when jianbin is unavailable", async ()
   );
 });
 
-test("does not run jianbin on account errors cancellation or pure delivery failures", async () => {
+test("runs opted-in jianbin after account errors but preserves cancellation and pure delivery guards", async () => {
   const account = loadPlugin({ response: { status: 402, body: { msg: "今日额度已用尽" } } });
   await assert.rejects(account.handlers.musicUrl(song()), { code: "CHKSZ_HTTP_402" });
-  assert.equal(account.jianbinRequests.length, 0);
+  assert.equal(account.jianbinRequests.length, 1);
 
   const cancelled = loadPlugin({
     response: () => {
@@ -840,12 +840,12 @@ for (const method of ["GET", "POST"]) {
     ["HTTP date", 429, new Date(START + 300_000).toUTCString(), 300],
     ["503 numeric seconds", 503, "300", 300],
     ["503 HTTP date", 503, new Date(START + 300_000).toUTCString(), 300],
-    ["clamped numeric seconds", 429, "999999", 900],
-    ["clamped HTTP date", 429, new Date(START + 86_400_000).toUTCString(), 900],
-    ["malformed header", 429, "invalid", 60],
-    ["past HTTP date", 429, new Date(START - 1_000).toUTCString(), 60],
-    ["negative seconds", 429, "-300", 60],
-    ["zero seconds", 429, "0", 60],
+    ["clamped numeric seconds", 429, "999999", 7200],
+    ["clamped HTTP date", 429, new Date(START + 86_400_000).toUTCString(), 7200],
+    ["malformed header", 429, "invalid", 120],
+    ["past HTTP date", 429, new Date(START - 1_000).toUTCString(), 120],
+    ["negative seconds", 429, "-300", 120],
+    ["zero seconds", 429, "0", 120],
     ["malformed 503 header", 503, "invalid", 120],
   ]) {
     test(`honors ${method} Retry-After ${label}`, async () => {
@@ -1114,16 +1114,18 @@ for (const [label, settings] of [
     });
 
     await assert.rejects(host.handlers.musicUrl(song()), { code: "CHKSZ_TRACK_UNAVAILABLE" });
-    assert.equal(host.registration.settings.find(({ key }) => key === "jianbinFallback").default, false);
+    assert.equal(host.registration.settings.find(({ key }) => key === "thirdPartyFallback").default, false);
+    assert.ok(!host.registration.settings.some(({ key }) => key === "jianbinFallback"));
     assert.equal(host.jianbinRequests.length, 0, "metadata must stay off the free channel until opt-in");
   });
 }
 
-test("an opted-in Jianbin fallback still requires the ChKSz API key", async () => {
-  const host = loadPlugin({ apiKey: "", response: UNAVAILABLE });
-
-  await assert.rejects(host.handlers.musicUrl(song()), { code: "CHKSZ_CONFIG_MISSING" });
-  assert.equal(host.hostRequests.length, 0);
+test("an opted-in Jianbin fallback works without the ChKSz API key", async () => {
+  const host = loadPlugin({ apiKey: "", response: UNAVAILABLE,
+    jianbinResponse: (url, options) => options.method === "POST" ? searchResult([result("186109", { type: "wy" })]) : landing("cookie-1") });
+  assert.equal((await host.handlers.musicUrl(song())).url, jianbinUrl("wy", "186109"));
+  assert.equal(host.requests.length, 0);
+  assert.equal(host.jianbinRequests.length, 2);
 });
 
 const chkszRequestLimit = (url) => {
@@ -1179,7 +1181,7 @@ test("preserves the ChKSz limit error when the independent Jianbin fallback also
   });
 
   await assert.rejects(host.handlers.musicUrl(song({}, { quality: "lq" })), (error) =>
-    error.code === "CHKSZ_CROSS_PLATFORM_LIMIT" && error.message.includes("煎饼免费源已尝试"));
+    error.code === "CHKSZ_CROSS_PLATFORM_LIMIT" && error.attempts.some((a) => a.providerId === "jianbin" && a.status === "miss"));
   assert.equal(host.requests.length, 9);
   assert.equal(host.jianbinRequests.length, 5, "same-type lookup plus all three cross-type searches");
 });

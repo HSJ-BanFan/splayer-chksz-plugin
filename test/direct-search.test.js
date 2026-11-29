@@ -198,7 +198,7 @@ test("three distinct keywords hitting search 404 put the ChKSz search on cooldow
   );
 });
 
-test("a 5xx Retry-After header shortens the platform cooldown instead of the fixed two minutes", async () => {
+test("a shorter 5xx Retry-After cannot shorten the minimum service backoff", async () => {
   let time = START;
   const host = loadPlugin({
     now: () => time,
@@ -214,7 +214,10 @@ test("a 5xx Retry-After header shortens the platform cooldown instead of the fix
   host.requests.length = 0;
   time += 46_000;
   await assert.rejects(host.handlers.musicUrl(song({ id: "2", name: "说谎" })));
-  assert.ok(chkszPaths(host).includes("/api/kugou_music"), "45 秒后酷狗应重新探测");
+  assert.ok(!chkszPaths(host).includes("/api/kugou_music"), "短 Retry-After 不能绕过两分钟退避");
+  time += 75_000;
+  await assert.rejects(host.handlers.musicUrl(song({ id: "3", name: "第三首" })));
+  assert.ok(chkszPaths(host).includes("/api/kugou_music"), "两分钟后允许半开探测");
 });
 
 test("quota errors include the remaining free and paid quota from the response headers", async () => {
