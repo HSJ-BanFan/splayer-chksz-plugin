@@ -42,6 +42,15 @@ import {
 import { isTerminalError } from "../../core/errors.js";
 export function createChkszClient(runtime, sessions) {
   const { getSession, assertCurrentSession } = sessions;
+  const assertContext = (context) => {
+    const owner = context.breakerScope?.context ?? context;
+    assertCurrentSession(owner.state);
+    if (owner.expired || owner.state.clock() >= owner.deadline)
+      throw pluginError(
+        "CHKSZ_RESOLUTION_TIMEOUT",
+        "SPlayer 播放地址解析已达到时间上限。",
+      );
+  };
   const requestWithTimeout = (url, options, code) =>
     timedRequest(runtime, url, options, code);
   const assertRateLimit = (state) => {
@@ -55,7 +64,7 @@ export function createChkszClient(runtime, sessions) {
   };
 
   const breakerRemaining = (state, key) =>
-    remainingSeconds(state.breaker.inspect(key).openUntil);
+    remainingSeconds(state.breaker.inspect(key).openUntil, state.clock);
 
   const isUpstreamUnavailableError = (error) =>
     [502, 503, 504].includes(Number(error?.status));
@@ -221,12 +230,14 @@ export function createChkszClient(runtime, sessions) {
   const performRequestJson = async (
     endpoint,
     params,
-    { budget, deadline, state, globalBudget },
+    context,
   ) => {
+    const { budget, deadline, state, globalBudget } = context;
+    assertContext(context);
     let timeout = 20_000;
     let timeoutCode = "CHKSZ_REQUEST_TIMEOUT";
     const remainingResolutionTime = Number.isFinite(deadline)
-      ? deadline - Date.now()
+      ? deadline - state.clock()
       : Infinity;
     if (remainingResolutionTime <= 0) {
       throw pluginError(
@@ -236,7 +247,7 @@ export function createChkszClient(runtime, sessions) {
     }
 
     if (budget) {
-      const remainingTime = budget.deadline - Date.now();
+      const remainingTime = budget.deadline - state.clock();
       if (budget.remaining <= 0 || remainingTime <= 0) {
         throw pluginError(
           CROSS_PLATFORM_LIMIT_ERROR,
@@ -254,7 +265,7 @@ export function createChkszClient(runtime, sessions) {
       timeout = Math.max(1, Math.min(timeout, remainingResolutionTime));
     }
 
-    spendBudget(globalBudget);
+    spendBudget(globalBudget, state.clock);
     const requestUrl = buildApiUrl(endpoint, params, state.apiKey);
     const requestOptions = {
       method: "GET",
@@ -269,6 +280,7 @@ export function createChkszClient(runtime, sessions) {
         timeoutCode,
       );
     } catch (error) {
+      assertContext(context);
       if (isHostCancellationError(error)) {
         const code =
           typeof error?.code === "string" && error.code
@@ -290,11 +302,11 @@ export function createChkszClient(runtime, sessions) {
         const hostTimeoutCode =
           timeoutCode === "CHKSZ_RESOLUTION_TIMEOUT" &&
           Number.isFinite(deadline) &&
-          Date.now() >= deadline
+          state.clock() >= deadline
             ? "CHKSZ_RESOLUTION_TIMEOUT"
             : timeoutCode === CROSS_PLATFORM_LIMIT_ERROR &&
                 budget &&
-                Date.now() >= budget.deadline
+                state.clock() >= budget.deadline
               ? CROSS_PLATFORM_LIMIT_ERROR
               : "CHKSZ_REQUEST_TIMEOUT";
         throw pluginError(
@@ -312,6 +324,7 @@ export function createChkszClient(runtime, sessions) {
       );
     }
 
+    assertContext(context);
     if (
       !response ||
       Number(response.status) < 200 ||
@@ -355,15 +368,10 @@ export function createChkszClient(runtime, sessions) {
 
   const requestJson = async (endpoint, params, context = {}) => {
     const state = context.state ?? getSession();
-    assertCurrentSession(state);
+    context = { ...context, state };
+    assertContext(context);
     // Cache hits do not spend a request budget, but must respect the total deadline.
-    if (Number.isFinite(context.deadline) && Date.now() >= context.deadline) {
-      throw pluginError(
-        "CHKSZ_RESOLUTION_TIMEOUT",
-        "SPlayer 播放地址解析已达到时间上限。",
-      );
-    }
-    if (context.budget && Date.now() >= context.budget.deadline) {
+    if (context.budget && state.clock() >= context.budget.deadline) {
       throw pluginError(
         CROSS_PLATFORM_LIMIT_ERROR,
         "ChKSz 跨平台兜底已达到请求或时间上限。",
@@ -393,13 +401,18 @@ export function createChkszClient(runtime, sessions) {
         ),
     )?.[0];
     const channel = `chksz:${source}:${params.msg || params.keyword ? "search" : "playback"}`;
+    await state.breaker.hydrate(["chksz:account", channel]);
+    assertContext(context);
     let accountTicket, channelTicket;
     const acquire = (id) => {
       if (!context.breakerScope) return state.breaker.acquire(id);
       const tickets = context.breakerScope.tickets;
       if (!tickets.has(id)) {
         const ticket = state.breaker.acquire(id);
-        if (ticket) tickets.set(id, ticket);
+        if (ticket) {
+          tickets.set(id, ticket);
+          context.breakerScope.context.tickets?.add(ticket);
+        }
       }
       return tickets.get(id);
     };
@@ -417,12 +430,19 @@ export function createChkszClient(runtime, sessions) {
         );
       }
       body = await performRequestJson(endpoint, params, { ...context, state });
-      assertCurrentSession(state);
+      assertContext(context);
       if (!context.breakerScope) {
         state.breaker.complete(accountTicket, "candidate");
         state.breaker.complete(channelTicket, "candidate");
       }
     } catch (error) {
+      try {
+        assertContext(context);
+      } catch (inactive) {
+        state.breaker.complete(accountTicket, "candidate");
+        state.breaker.complete(channelTicket, "candidate");
+        throw inactive;
+      }
       if (isAccountError(error))
         state.breaker.complete(
           accountTicket,
@@ -503,17 +523,12 @@ export function createChkszClient(runtime, sessions) {
   // One capability owns a recovery probe across its search/quality requests. Only a
   // fully accepted result resets the account and the destination's service channels.
   const withBreakerOutcome = async (context, operation, isHit) => {
-    const breakerScope = { tickets: new Map(), acceptedSource: undefined };
+    const breakerScope = { tickets: new Map(), acceptedSource: undefined, context };
     const scoped = { ...context, breakerScope };
     let hit = false;
     try {
       const result = await operation(scoped);
-      assertCurrentSession(context.state);
-      if (Date.now() >= context.deadline)
-        throw pluginError(
-          "CHKSZ_RESOLUTION_TIMEOUT",
-          "SPlayer 播放地址解析已达到时间上限。",
-        );
+      assertContext(context);
       hit = isHit(result);
       return result;
     } finally {
@@ -525,6 +540,7 @@ export function createChkszClient(runtime, sessions) {
           ticket,
           hit && accepted ? "success" : "candidate",
         );
+        context.tickets?.delete(ticket);
       }
     }
   };
@@ -593,6 +609,7 @@ export function createChkszClient(runtime, sessions) {
     return result;
   };
   return {
+    assertContext,
     withBreakerOutcome,
     requestJson,
     requestKey,

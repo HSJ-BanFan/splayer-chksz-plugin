@@ -73,8 +73,8 @@ export const writeCache = (map, key, value, until) => {
   map.set(key, { value, until });
 };
 
-export const remainingSeconds = (until) =>
-  Math.max(0, Math.ceil((Number(until) - Date.now()) / 1000));
+export const remainingSeconds = (until, clock = Date.now) =>
+  Math.max(0, Math.ceil((Number(until) - clock()) / 1000));
 
 export const CACHE_LIMIT = 128;
 

@@ -99,6 +99,7 @@ export function createSessions(runtime, providers, { clock = Date.now } = {}) {
         config,
         apiKey: config.apiKey,
         signature,
+        clock,
         pending: new Map(),
         probes: new Map(),
         providers: Object.fromEntries(

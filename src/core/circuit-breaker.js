@@ -1,5 +1,6 @@
 const BACKOFF = [120_000, 600_000, 1_800_000, 7_200_000];
 const MAX_BACKOFF = BACKOFF.at(-1);
+const HYDRATION_TIMEOUT = 100;
 
 // Session fingerprint only; never persist raw settings or account credentials.
 const fingerprint = (scope) =>
@@ -46,6 +47,7 @@ export function createCircuitBreaker({
 } = {}) {
   const scopeId = fingerprint(scope);
   const entries = new Map();
+  const tickets = new Set();
   let active = true;
   const snapshotOf = (entry) => ({
     scope: scopeId,
@@ -61,12 +63,25 @@ export function createCircuitBreaker({
         revision: 0,
         halfProbe: null,
         scheduled: false,
+        hydrated: false,
       };
       entries.set(id, entry);
-      persistence
-        .load(`breaker:v1:${id}`)
+      let finish;
+      entry.ready = new Promise((resolve) => {
+        finish = resolve;
+      });
+      const timer = setTimeout(() => entry.finish(), HYDRATION_TIMEOUT);
+      entry.finish = () => {
+        entry.hydrated = true;
+        clearTimeout(timer);
+        finish();
+      };
+      Promise.resolve()
+        .then(() => persistence.load(`breaker:v1:${id}`))
         .then((saved) => {
-          if (!active || entry.revision || saved?.scope !== scopeId) return;
+          if (
+            !active || entry.hydrated || entry.revision || saved?.scope !== scopeId
+          ) return;
           if (
             !Number.isInteger(saved.failures) ||
             saved.failures < 1 ||
@@ -79,7 +94,8 @@ export function createCircuitBreaker({
           entry.failures = saved.failures;
           entry.openUntil = saved.openUntil;
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(entry.finish);
     }
     return entries.get(id);
   }
@@ -103,7 +119,9 @@ export function createCircuitBreaker({
     if (!active) return null;
     const entry = entryFor(id);
     if (entry.openUntil > clock() || entry.halfProbe) return null;
-    entry.revision++;
+    // Synchronous callers opt out of pending storage; admitted traffic must never
+    // be reclassified by a late snapshot. Router callers hydrate before admission.
+    entry.finish();
     const token = {
       id,
       epoch: entry.epoch,
@@ -111,11 +129,13 @@ export function createCircuitBreaker({
       settled: false,
     };
     if (token.halfOpen) entry.halfProbe = token;
+    tickets.add(token);
     return token;
   }
   function complete(token, outcome, retryAfterSeconds = 0) {
     if (!token || token.settled || !active) return;
     token.settled = true;
+    tickets.delete(token);
     const entry = entryFor(token.id);
     if (entry.halfProbe === token) entry.halfProbe = null;
     if (entry.epoch !== token.epoch) {
@@ -156,6 +176,9 @@ export function createCircuitBreaker({
   return {
     acquire,
     complete,
+    hydrate(ids) {
+      return Promise.all(ids.map((id) => entryFor(id).ready));
+    },
     inspect(id) {
       const e = entryFor(id);
       return {
@@ -168,7 +191,9 @@ export function createCircuitBreaker({
       return snapshotOf(entryFor(id));
     },
     dispose() {
+      for (const ticket of tickets) complete(ticket, "candidate");
       active = false;
+      for (const entry of entries.values()) entry.finish();
     },
   };
 }

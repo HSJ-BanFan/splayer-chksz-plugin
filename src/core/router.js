@@ -80,6 +80,10 @@ export function createRouter({
         trace.error = { code: available.code, message: trace.reason };
       return null;
     }
+    if (!provider.managesServiceBreakers) {
+      await ctx.state.breaker.hydrate([provider.id]);
+      assertActive(ctx);
+    }
     const ticket = provider.managesServiceBreakers
       ? undefined
       : ctx.state.breaker.acquire(provider.id);
@@ -188,6 +192,9 @@ export function createRouter({
         }),
       ]);
     } finally {
+      for (const ticket of ctx.tickets)
+        ctx.state.breaker.complete(ticket, "candidate");
+      ctx.tickets.clear();
       if (timer !== undefined) timers.clearTimeout(timer);
     }
   }

@@ -31,6 +31,7 @@
   // src/core/circuit-breaker.js
   var BACKOFF = [12e4, 6e5, 18e5, 72e5];
   var MAX_BACKOFF = BACKOFF.at(-1);
+  var HYDRATION_TIMEOUT = 100;
   var fingerprint = (scope) => [17, 31, 71, 127].map((seed) => {
     let hash = seed;
     for (const char of scope)
@@ -64,6 +65,7 @@
   } = {}) {
     const scopeId = fingerprint(scope);
     const entries = /* @__PURE__ */ new Map();
+    const tickets = /* @__PURE__ */ new Set();
     let active = true;
     const snapshotOf = (entry) => ({
       scope: scopeId,
@@ -78,17 +80,28 @@
           epoch: 0,
           revision: 0,
           halfProbe: null,
-          scheduled: false
+          scheduled: false,
+          hydrated: false
         };
         entries.set(id, entry);
-        persistence.load(`breaker:v1:${id}`).then((saved) => {
-          if (!active || entry.revision || saved?.scope !== scopeId) return;
+        let finish;
+        entry.ready = new Promise((resolve) => {
+          finish = resolve;
+        });
+        const timer = setTimeout(() => entry.finish(), HYDRATION_TIMEOUT);
+        entry.finish = () => {
+          entry.hydrated = true;
+          clearTimeout(timer);
+          finish();
+        };
+        Promise.resolve().then(() => persistence.load(`breaker:v1:${id}`)).then((saved) => {
+          if (!active || entry.hydrated || entry.revision || saved?.scope !== scopeId) return;
           if (!Number.isInteger(saved.failures) || saved.failures < 1 || saved.failures > BACKOFF.length || !Number.isFinite(saved.openUntil) || saved.openUntil < 0 || saved.openUntil > clock() + MAX_BACKOFF)
             return;
           entry.failures = saved.failures;
           entry.openUntil = saved.openUntil;
         }).catch(() => {
-        });
+        }).finally(entry.finish);
       }
       return entries.get(id);
     }
@@ -111,7 +124,7 @@
       if (!active) return null;
       const entry = entryFor(id);
       if (entry.openUntil > clock() || entry.halfProbe) return null;
-      entry.revision++;
+      entry.finish();
       const token = {
         id,
         epoch: entry.epoch,
@@ -119,11 +132,13 @@
         settled: false
       };
       if (token.halfOpen) entry.halfProbe = token;
+      tickets.add(token);
       return token;
     }
     function complete(token, outcome, retryAfterSeconds = 0) {
       if (!token || token.settled || !active) return;
       token.settled = true;
+      tickets.delete(token);
       const entry = entryFor(token.id);
       if (entry.halfProbe === token) entry.halfProbe = null;
       if (entry.epoch !== token.epoch) {
@@ -154,6 +169,9 @@
     return {
       acquire,
       complete,
+      hydrate(ids) {
+        return Promise.all(ids.map((id) => entryFor(id).ready));
+      },
       inspect(id) {
         const e = entryFor(id);
         return {
@@ -166,7 +184,9 @@
         return snapshotOf(entryFor(id));
       },
       dispose() {
+        for (const ticket of tickets) complete(ticket, "candidate");
         active = false;
+        for (const entry of entries.values()) entry.finish();
       }
     };
   }
@@ -251,6 +271,7 @@
           config,
           apiKey: config.apiKey,
           signature,
+          clock,
           pending: /* @__PURE__ */ new Map(),
           probes: /* @__PURE__ */ new Map(),
           providers: Object.fromEntries(
@@ -325,7 +346,7 @@
     while (map.size >= CACHE_LIMIT) map.delete(map.keys().next().value);
     map.set(key, { value, until });
   };
-  var remainingSeconds = (until) => Math.max(0, Math.ceil((Number(until) - Date.now()) / 1e3));
+  var remainingSeconds = (until, clock = Date.now) => Math.max(0, Math.ceil((Number(until) - clock()) / 1e3));
   var CACHE_LIMIT = 128;
   var CACHE_TTL = 5 * 6e4;
   var UNAVAILABLE_TTL = 6e4;
@@ -694,6 +715,10 @@
           trace.error = { code: available.code, message: trace.reason };
         return null;
       }
+      if (!provider.managesServiceBreakers) {
+        await ctx.state.breaker.hydrate([provider.id]);
+        assertActive(ctx);
+      }
       const ticket = provider.managesServiceBreakers ? void 0 : ctx.state.breaker.acquire(provider.id);
       if (!provider.managesServiceBreakers && !ticket) {
         trace.status = "cooldown";
@@ -791,6 +816,9 @@
           })
         ]);
       } finally {
+        for (const ticket of ctx.tickets)
+          ctx.state.breaker.complete(ticket, "candidate");
+        ctx.tickets.clear();
         if (timer !== void 0) timers.clearTimeout(timer);
       }
     }
@@ -1327,6 +1355,15 @@
   // src/providers/chksz/client.js
   function createChkszClient(runtime, sessions2) {
     const { getSession, assertCurrentSession } = sessions2;
+    const assertContext = (context) => {
+      const owner = context.breakerScope?.context ?? context;
+      assertCurrentSession(owner.state);
+      if (owner.expired || owner.state.clock() >= owner.deadline)
+        throw pluginError(
+          "CHKSZ_RESOLUTION_TIMEOUT",
+          "SPlayer \u64AD\u653E\u5730\u5740\u89E3\u6790\u5DF2\u8FBE\u5230\u65F6\u95F4\u4E0A\u9650\u3002"
+        );
+    };
     const requestWithTimeout2 = (url, options, code) => requestWithTimeout(runtime, url, options, code);
     const assertRateLimit = (state) => {
       const remaining = breakerRemaining(state, "chksz:account");
@@ -1337,7 +1374,7 @@
         );
       }
     };
-    const breakerRemaining = (state, key) => remainingSeconds(state.breaker.inspect(key).openUntil);
+    const breakerRemaining = (state, key) => remainingSeconds(state.breaker.inspect(key).openUntil, state.clock);
     const isUpstreamUnavailableError = (error) => [502, 503, 504].includes(Number(error?.status));
     const canDirectSearch = (state, source) => Boolean(getSourcePolicy(source).directSearch) && Boolean(state?.config.directSearchFallback);
     const coolingDownPlatform = (state, source) => breakerRemaining(state, `chksz:${source}:playback`) || (canDirectSearch(state, source) ? 0 : breakerRemaining(state, `chksz:${source}:search`));
@@ -1458,10 +1495,12 @@
     const isProviderError = (error) => /^CHKSZ_(HTTP(?:_\d{3}|_ERROR)|API_|INVALID_RESPONSE)/.test(
       String(error?.code)
     );
-    const performRequestJson = async (endpoint, params, { budget, deadline, state, globalBudget }) => {
+    const performRequestJson = async (endpoint, params, context) => {
+      const { budget, deadline, state, globalBudget } = context;
+      assertContext(context);
       let timeout = 2e4;
       let timeoutCode = "CHKSZ_REQUEST_TIMEOUT";
-      const remainingResolutionTime = Number.isFinite(deadline) ? deadline - Date.now() : Infinity;
+      const remainingResolutionTime = Number.isFinite(deadline) ? deadline - state.clock() : Infinity;
       if (remainingResolutionTime <= 0) {
         throw pluginError(
           "CHKSZ_RESOLUTION_TIMEOUT",
@@ -1469,7 +1508,7 @@
         );
       }
       if (budget) {
-        const remainingTime = budget.deadline - Date.now();
+        const remainingTime = budget.deadline - state.clock();
         if (budget.remaining <= 0 || remainingTime <= 0) {
           throw pluginError(
             CROSS_PLATFORM_LIMIT_ERROR,
@@ -1486,7 +1525,7 @@
         }
         timeout = Math.max(1, Math.min(timeout, remainingResolutionTime));
       }
-      spendBudget(globalBudget);
+      spendBudget(globalBudget, state.clock);
       const requestUrl = buildApiUrl(endpoint, params, state.apiKey);
       const requestOptions = {
         method: "GET",
@@ -1501,6 +1540,7 @@
           timeoutCode
         );
       } catch (error) {
+        assertContext(context);
         if (isHostCancellationError(error)) {
           const code = typeof error?.code === "string" && error.code ? error.code : "PLUGIN_CANCELLED";
           throw pluginError(
@@ -1512,7 +1552,7 @@
           throw error;
         }
         if (isHostRequestTimeoutError(error)) {
-          const hostTimeoutCode = timeoutCode === "CHKSZ_RESOLUTION_TIMEOUT" && Number.isFinite(deadline) && Date.now() >= deadline ? "CHKSZ_RESOLUTION_TIMEOUT" : timeoutCode === CROSS_PLATFORM_LIMIT_ERROR && budget && Date.now() >= budget.deadline ? CROSS_PLATFORM_LIMIT_ERROR : "CHKSZ_REQUEST_TIMEOUT";
+          const hostTimeoutCode = timeoutCode === "CHKSZ_RESOLUTION_TIMEOUT" && Number.isFinite(deadline) && state.clock() >= deadline ? "CHKSZ_RESOLUTION_TIMEOUT" : timeoutCode === CROSS_PLATFORM_LIMIT_ERROR && budget && state.clock() >= budget.deadline ? CROSS_PLATFORM_LIMIT_ERROR : "CHKSZ_REQUEST_TIMEOUT";
           throw pluginError(
             hostTimeoutCode,
             hostTimeoutCode === "CHKSZ_RESOLUTION_TIMEOUT" ? "SPlayer \u64AD\u653E\u5730\u5740\u89E3\u6790\u5DF2\u8FBE\u5230\u65F6\u95F4\u4E0A\u9650\u3002" : hostTimeoutCode === CROSS_PLATFORM_LIMIT_ERROR ? "ChKSz \u8DE8\u5E73\u53F0\u515C\u5E95\u5DF2\u8FBE\u5230\u8BF7\u6C42\u6216\u65F6\u95F4\u4E0A\u9650\u3002" : `ChKSz \u8BF7\u6C42\u8D85\u8FC7 ${timeout} \u6BEB\u79D2\u3002`
@@ -1523,6 +1563,7 @@
           `ChKSz \u7F51\u7EDC\u8BF7\u6C42\u5931\u8D25\uFF1A${redactSensitiveData(error?.message ?? error)}`
         );
       }
+      assertContext(context);
       if (!response || Number(response.status) < 200 || Number(response.status) >= 300) {
         throwHttpError(response);
       }
@@ -1549,14 +1590,9 @@
     };
     const requestJson = async (endpoint, params, context = {}) => {
       const state = context.state ?? getSession();
-      assertCurrentSession(state);
-      if (Number.isFinite(context.deadline) && Date.now() >= context.deadline) {
-        throw pluginError(
-          "CHKSZ_RESOLUTION_TIMEOUT",
-          "SPlayer \u64AD\u653E\u5730\u5740\u89E3\u6790\u5DF2\u8FBE\u5230\u65F6\u95F4\u4E0A\u9650\u3002"
-        );
-      }
-      if (context.budget && Date.now() >= context.budget.deadline) {
+      context = { ...context, state };
+      assertContext(context);
+      if (context.budget && state.clock() >= context.budget.deadline) {
         throw pluginError(
           CROSS_PLATFORM_LIMIT_ERROR,
           "ChKSz \u8DE8\u5E73\u53F0\u515C\u5E95\u5DF2\u8FBE\u5230\u8BF7\u6C42\u6216\u65F6\u95F4\u4E0A\u9650\u3002"
@@ -1576,13 +1612,18 @@
         )
       )?.[0];
       const channel = `chksz:${source}:${params.msg || params.keyword ? "search" : "playback"}`;
+      await state.breaker.hydrate(["chksz:account", channel]);
+      assertContext(context);
       let accountTicket, channelTicket;
       const acquire = (id) => {
         if (!context.breakerScope) return state.breaker.acquire(id);
         const tickets = context.breakerScope.tickets;
         if (!tickets.has(id)) {
           const ticket = state.breaker.acquire(id);
-          if (ticket) tickets.set(id, ticket);
+          if (ticket) {
+            tickets.set(id, ticket);
+            context.breakerScope.context.tickets?.add(ticket);
+          }
         }
         return tickets.get(id);
       };
@@ -1599,12 +1640,19 @@
           );
         }
         body = await performRequestJson(endpoint, params, { ...context, state });
-        assertCurrentSession(state);
+        assertContext(context);
         if (!context.breakerScope) {
           state.breaker.complete(accountTicket, "candidate");
           state.breaker.complete(channelTicket, "candidate");
         }
       } catch (error) {
+        try {
+          assertContext(context);
+        } catch (inactive) {
+          state.breaker.complete(accountTicket, "candidate");
+          state.breaker.complete(channelTicket, "candidate");
+          throw inactive;
+        }
         if (isAccountError(error))
           state.breaker.complete(
             accountTicket,
@@ -1677,17 +1725,12 @@
       return body;
     };
     const withBreakerOutcome = async (context, operation, isHit) => {
-      const breakerScope = { tickets: /* @__PURE__ */ new Map(), acceptedSource: void 0 };
+      const breakerScope = { tickets: /* @__PURE__ */ new Map(), acceptedSource: void 0, context };
       const scoped = { ...context, breakerScope };
       let hit = false;
       try {
         const result = await operation(scoped);
-        assertCurrentSession(context.state);
-        if (Date.now() >= context.deadline)
-          throw pluginError(
-            "CHKSZ_RESOLUTION_TIMEOUT",
-            "SPlayer \u64AD\u653E\u5730\u5740\u89E3\u6790\u5DF2\u8FBE\u5230\u65F6\u95F4\u4E0A\u9650\u3002"
-          );
+        assertContext(context);
         hit = isHit(result);
         return result;
       } finally {
@@ -1697,6 +1740,7 @@
             ticket,
             hit && accepted ? "success" : "candidate"
           );
+          context.tickets?.delete(ticket);
         }
       }
     };
@@ -1756,6 +1800,7 @@
       return result;
     };
     return {
+      assertContext,
       withBreakerOutcome,
       requestJson,
       requestKey,
@@ -1896,19 +1941,21 @@
       noteSearchOutcome
     } = client;
     const { resolveOnPlatform } = playback;
-    const breakerRemaining = (state, key) => remainingSeconds(state.breaker.inspect(key).openUntil);
+    const breakerRemaining = (state, key) => remainingSeconds(state.breaker.inspect(key).openUntil, state.clock);
     const performDirectSearch = async (source, keyword, { budget, deadline, state, globalBudget, breakerScope } = {}) => {
+      const clock = state?.clock ?? Date.now;
       const { directSearch } = getSourcePolicy(source);
       if (state) assertCurrentSession(state);
       const cacheKey = requestKey(directSearch.cacheVersion, { keyword });
       const assertSearchDeadline = () => {
-        if (Number.isFinite(deadline) && Date.now() >= deadline) {
+        if (state) client.assertContext({ state, deadline, breakerScope });
+        if (Number.isFinite(deadline) && clock() >= deadline) {
           throw pluginError(
             "CHKSZ_RESOLUTION_TIMEOUT",
             "SPlayer \u64AD\u653E\u5730\u5740\u89E3\u6790\u5DF2\u8FBE\u5230\u65F6\u95F4\u4E0A\u9650\u3002"
           );
         }
-        if (budget && Date.now() >= budget.deadline) {
+        if (budget && clock() >= budget.deadline) {
           throw pluginError(
             CROSS_PLATFORM_LIMIT_ERROR,
             "ChKSz \u8DE8\u5E73\u53F0\u515C\u5E95\u5DF2\u8FBE\u5230\u8BF7\u6C42\u6216\u65F6\u95F4\u4E0A\u9650\u3002"
@@ -1920,6 +1967,9 @@
         const cached = readCache(state.providers.chksz.responses, cacheKey);
         if (cached?.candidates) return cached.candidates;
       }
+      const channel = `chksz:${source}:direct`;
+      if (state) await state.breaker.hydrate([channel]);
+      assertSearchDeadline();
       const cooldown = state ? breakerRemaining(state, `chksz:${source}:direct`) : 0;
       if (cooldown > 0) {
         throw pluginError(
@@ -1930,7 +1980,7 @@
       let timeout = DIRECT_SEARCH_TIMEOUT;
       let timeoutCode = "CHKSZ_REQUEST_TIMEOUT";
       if (budget) {
-        const remaining = budget.deadline - Date.now();
+        const remaining = budget.deadline - clock();
         if (remaining <= 0) {
           throw pluginError(
             CROSS_PLATFORM_LIMIT_ERROR,
@@ -1943,7 +1993,7 @@
         }
       }
       if (Number.isFinite(deadline)) {
-        const remaining = deadline - Date.now();
+        const remaining = deadline - clock();
         if (remaining <= 0) {
           throw pluginError(
             "CHKSZ_RESOLUTION_TIMEOUT",
@@ -1955,17 +2005,19 @@
           timeoutCode = "CHKSZ_RESOLUTION_TIMEOUT";
         }
       }
-      const channel = `chksz:${source}:direct`;
       const ticket = breakerScope?.tickets.get(channel) ?? state?.breaker.acquire(channel);
       if (state && !ticket)
         throw pluginError(
           DIRECT_SEARCH_ERROR,
           `${directSearch.name}\u534A\u5F00\u63A2\u6D4B\u6B63\u5728\u8FDB\u884C\uFF0C\u672A\u53D1\u8D77\u8BF7\u6C42\u3002`
         );
-      if (ticket && breakerScope) breakerScope.tickets.set(channel, ticket);
+      if (ticket && breakerScope) {
+        breakerScope.tickets.set(channel, ticket);
+        breakerScope.context.tickets?.add(ticket);
+      }
       try {
         let response;
-        spendBudget(globalBudget);
+        spendBudget(globalBudget, clock);
         try {
           response = await requestWithTimeout2(
             directSearch.endpoint,
@@ -2009,12 +2061,18 @@
             state.providers.chksz.responses,
             cacheKey,
             { candidates },
-            Date.now() + (candidates.length ? CACHE_TTL : UNAVAILABLE_TTL)
+            clock() + (candidates.length ? CACHE_TTL : UNAVAILABLE_TTL)
           );
         }
         if (!breakerScope) state?.breaker.complete(ticket, "candidate");
         return candidates;
       } catch (error) {
+        try {
+          assertSearchDeadline();
+        } catch (inactive) {
+          state?.breaker.complete(ticket, "candidate");
+          throw inactive;
+        }
         state?.breaker.complete(
           ticket,
           isTerminalError(error) || isCrossPlatformLimitError(error) ? "candidate" : "service",
@@ -2022,6 +2080,8 @@
         );
         breakerScope?.tickets.delete(channel);
         throw error;
+      } finally {
+        if (ticket?.settled) breakerScope?.context.tickets?.delete(ticket);
       }
     };
     const isSearchTermination = (error) => isTerminalError(error) || isCrossPlatformLimitError(error) || isAccountError(error);
@@ -2101,7 +2161,7 @@
     const resolveAcrossPlatforms = async (policy, quality, track, deadline, state, primaryError, globalBudget, breakerScope) => {
       const budget = {
         remaining: state.config.economyMode ? 4 : CROSS_PLATFORM_REQUEST_BUDGET,
-        deadline: Math.min(deadline, Date.now() + CROSS_PLATFORM_TIME_BUDGET)
+        deadline: Math.min(deadline, state.clock() + CROSS_PLATFORM_TIME_BUDGET)
       };
       const requestContext = {
         budget,
@@ -2226,7 +2286,7 @@
         );
       }
       if (firstRecoverableError) throw firstRecoverableError;
-      if (budget.remaining <= 0 || budget.deadline - Date.now() <= 0) {
+      if (budget.remaining <= 0 || budget.deadline - state.clock() <= 0) {
         throw pluginError(
           CROSS_PLATFORM_LIMIT_ERROR,
           "ChKSz \u8DE8\u5E73\u53F0\u515C\u5E95\u5DF2\u8FBE\u5230\u8BF7\u6C42\u6216\u65F6\u95F4\u4E0A\u9650\u3002"
@@ -2398,7 +2458,7 @@
       // The client owns account and platform-specific service tickets.
       managesServiceBreakers: true,
       redactionRules: chkszRedactionRules,
-      canFallback: (error) => isAccountError(error) || client.isUpstreamUnavailableError(error) || client.isUnavailableQualityError(error),
+      canFallback: (error) => isAccountError(error) || error?.code === "CHKSZ_CHANNEL_COOLDOWN" || client.isUpstreamUnavailableError(error) || client.isUnavailableQualityError(error),
       diagnoseFailure({ attempts, track, source }) {
         const primary = attempts.filter(
           (a) => a.providerId === "chksz" && a.error
@@ -2428,7 +2488,7 @@
         searchFailures: /* @__PURE__ */ new Map(),
         unavailableTracks: /* @__PURE__ */ new Map()
       }),
-      checkAvailability(state, task) {
+      async checkAvailability(state, task) {
         if (task.capability === "cover" && task.source === "wy")
           return { ok: true };
         if (!state.apiKey)
@@ -2454,24 +2514,28 @@
           return { ok: true };
         if (task.capability === "search" && metadata.hasCachedSearch(state, task))
           return { ok: true };
+        await state.breaker.hydrate([
+          "chksz:account",
+          ...task.stage === "same" && task.capability === "resolveUrl" ? [`chksz:${task.source}:playback`] : []
+        ]);
         const account = state.breaker.inspect("chksz:account");
-        if (account.openUntil > Date.now() || account.state === "half-open")
+        if (account.openUntil > state.clock() || account.state === "half-open")
           return {
             ok: false,
             cooldown: true,
             code: "CHKSZ_RATE_LIMITED",
-            reason: `ChKSz \u8D26\u6237\u8BF7\u6C42\u53D7\u9650\uFF1A\u8BF7\u5728 ${remainingSeconds(account.openUntil)} \u79D2\u540E\u518D\u8BD5\u3002`
+            reason: `ChKSz \u8D26\u6237\u8BF7\u6C42\u53D7\u9650\uFF1A\u8BF7\u5728 ${remainingSeconds(account.openUntil, state.clock)} \u79D2\u540E\u518D\u8BD5\u3002`
           };
         if (task.stage === "same" && task.capability === "resolveUrl") {
-          const until = state.breaker.inspect(
+          const channel = state.breaker.inspect(
             `chksz:${task.source}:playback`
-          ).openUntil;
-          if (until > Date.now())
+          );
+          if (channel.openUntil > state.clock() || channel.state === "half-open")
             return {
               ok: false,
               cooldown: true,
               code: "CHKSZ_CHANNEL_COOLDOWN",
-              reason: `${SOURCE_POLICIES[task.source].name}\u4E0A\u6E38\u901A\u9053\u51B7\u5374\u4E2D\uFF08${remainingSeconds(until)} \u79D2\uFF09\uFF0C\u672A\u53D1\u8D77\u8BF7\u6C42\u3002`
+              reason: `${SOURCE_POLICIES[task.source].name}\u4E0A\u6E38\u901A\u9053\u51B7\u5374\u4E2D\uFF08${remainingSeconds(channel.openUntil, state.clock)} \u79D2\uFF09\uFF0C\u672A\u53D1\u8D77\u8BF7\u6C42\u3002`
             };
         }
         return { ok: true };
@@ -2501,7 +2565,7 @@
                 `chksz:${task.source}:playback`
               ].some((id) => {
                 const channel = ctx.state.breaker.inspect(id);
-                return channel.openUntil > Date.now() || channel.state === "half-open";
+                return channel.openUntil > ctx.state.clock() || channel.state === "half-open";
               });
               if (cooling && playback.hasCachedPlayback(
                 ctx.state,

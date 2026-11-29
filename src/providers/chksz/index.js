@@ -25,6 +25,7 @@ export function createChkszProvider(runtime, sessions, { probe }) {
     redactionRules: chkszRedactionRules,
     canFallback: (error) =>
       isAccountError(error) ||
+      error?.code === "CHKSZ_CHANNEL_COOLDOWN" ||
       client.isUpstreamUnavailableError(error) ||
       client.isUnavailableQualityError(error),
     diagnoseFailure({ attempts, track, source }) {
@@ -69,7 +70,7 @@ export function createChkszProvider(runtime, sessions, { probe }) {
       searchFailures: new Map(),
       unavailableTracks: new Map(),
     }),
-    checkAvailability(state, task) {
+    async checkAvailability(state, task) {
       if (task.capability === "cover" && task.source === "wy")
         return { ok: true };
       if (!state.apiKey)
@@ -103,24 +104,29 @@ export function createChkszProvider(runtime, sessions, { probe }) {
         return { ok: true };
       if (task.capability === "search" && metadata.hasCachedSearch(state, task))
         return { ok: true };
+      await state.breaker.hydrate([
+        "chksz:account",
+        ...(task.stage === "same" && task.capability === "resolveUrl"
+          ? [`chksz:${task.source}:playback`] : []),
+      ]);
       const account = state.breaker.inspect("chksz:account");
-      if (account.openUntil > Date.now() || account.state === "half-open")
+      if (account.openUntil > state.clock() || account.state === "half-open")
         return {
           ok: false,
           cooldown: true,
           code: "CHKSZ_RATE_LIMITED",
-          reason: `ChKSz 账户请求受限：请在 ${remainingSeconds(account.openUntil)} 秒后再试。`,
+          reason: `ChKSz 账户请求受限：请在 ${remainingSeconds(account.openUntil, state.clock)} 秒后再试。`,
         };
       if (task.stage === "same" && task.capability === "resolveUrl") {
-        const until = state.breaker.inspect(
+        const channel = state.breaker.inspect(
           `chksz:${task.source}:playback`,
-        ).openUntil;
-        if (until > Date.now())
+        );
+        if (channel.openUntil > state.clock() || channel.state === "half-open")
           return {
             ok: false,
             cooldown: true,
             code: "CHKSZ_CHANNEL_COOLDOWN",
-            reason: `${SOURCE_POLICIES[task.source].name}上游通道冷却中（${remainingSeconds(until)} 秒），未发起请求。`,
+            reason: `${SOURCE_POLICIES[task.source].name}上游通道冷却中（${remainingSeconds(channel.openUntil, state.clock)} 秒），未发起请求。`,
           };
       }
       return { ok: true };
@@ -153,7 +159,7 @@ export function createChkszProvider(runtime, sessions, { probe }) {
             ].some((id) => {
               const channel = ctx.state.breaker.inspect(id);
               return (
-                channel.openUntil > Date.now() || channel.state === "half-open"
+                channel.openUntil > ctx.state.clock() || channel.state === "half-open"
               );
             });
             if (

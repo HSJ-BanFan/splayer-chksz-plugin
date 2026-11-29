@@ -55,23 +55,25 @@ export function createSearch(runtime, sessions, { client, playback }) {
   } = client;
   const { resolveOnPlatform } = playback;
   const breakerRemaining = (state, key) =>
-    remainingSeconds(state.breaker.inspect(key).openUntil);
+    remainingSeconds(state.breaker.inspect(key).openUntil, state.clock);
   const performDirectSearch = async (
     source,
     keyword,
     { budget, deadline, state, globalBudget, breakerScope } = {},
   ) => {
+    const clock = state?.clock ?? Date.now;
     const { directSearch } = getSourcePolicy(source);
     if (state) assertCurrentSession(state);
     const cacheKey = requestKey(directSearch.cacheVersion, { keyword });
     const assertSearchDeadline = () => {
-      if (Number.isFinite(deadline) && Date.now() >= deadline) {
+      if (state) client.assertContext({ state, deadline, breakerScope });
+      if (Number.isFinite(deadline) && clock() >= deadline) {
         throw pluginError(
           "CHKSZ_RESOLUTION_TIMEOUT",
           "SPlayer 播放地址解析已达到时间上限。",
         );
       }
-      if (budget && Date.now() >= budget.deadline) {
+      if (budget && clock() >= budget.deadline) {
         throw pluginError(
           CROSS_PLATFORM_LIMIT_ERROR,
           "ChKSz 跨平台兜底已达到请求或时间上限。",
@@ -83,6 +85,10 @@ export function createSearch(runtime, sessions, { client, playback }) {
       const cached = readCache(state.providers.chksz.responses, cacheKey);
       if (cached?.candidates) return cached.candidates;
     }
+
+    const channel = `chksz:${source}:direct`;
+    if (state) await state.breaker.hydrate([channel]);
+    assertSearchDeadline();
 
     const cooldown = state
       ? breakerRemaining(state, `chksz:${source}:direct`)
@@ -96,7 +102,7 @@ export function createSearch(runtime, sessions, { client, playback }) {
     let timeout = DIRECT_SEARCH_TIMEOUT;
     let timeoutCode = "CHKSZ_REQUEST_TIMEOUT";
     if (budget) {
-      const remaining = budget.deadline - Date.now();
+      const remaining = budget.deadline - clock();
       if (remaining <= 0) {
         throw pluginError(
           CROSS_PLATFORM_LIMIT_ERROR,
@@ -109,7 +115,7 @@ export function createSearch(runtime, sessions, { client, playback }) {
       }
     }
     if (Number.isFinite(deadline)) {
-      const remaining = deadline - Date.now();
+      const remaining = deadline - clock();
       if (remaining <= 0) {
         throw pluginError(
           "CHKSZ_RESOLUTION_TIMEOUT",
@@ -122,7 +128,6 @@ export function createSearch(runtime, sessions, { client, playback }) {
       }
     }
 
-    const channel = `chksz:${source}:direct`;
     const ticket =
       breakerScope?.tickets.get(channel) ?? state?.breaker.acquire(channel);
     if (state && !ticket)
@@ -130,10 +135,13 @@ export function createSearch(runtime, sessions, { client, playback }) {
         DIRECT_SEARCH_ERROR,
         `${directSearch.name}半开探测正在进行，未发起请求。`,
       );
-    if (ticket && breakerScope) breakerScope.tickets.set(channel, ticket);
+    if (ticket && breakerScope) {
+      breakerScope.tickets.set(channel, ticket);
+      breakerScope.context.tickets?.add(ticket);
+    }
     try {
       let response;
-      spendBudget(globalBudget);
+      spendBudget(globalBudget, clock);
       try {
         response = await requestWithTimeout(
           directSearch.endpoint,
@@ -182,12 +190,18 @@ export function createSearch(runtime, sessions, { client, playback }) {
           state.providers.chksz.responses,
           cacheKey,
           { candidates },
-          Date.now() + (candidates.length ? CACHE_TTL : UNAVAILABLE_TTL),
+          clock() + (candidates.length ? CACHE_TTL : UNAVAILABLE_TTL),
         );
       }
       if (!breakerScope) state?.breaker.complete(ticket, "candidate");
       return candidates;
     } catch (error) {
+      try {
+        assertSearchDeadline();
+      } catch (inactive) {
+        state?.breaker.complete(ticket, "candidate");
+        throw inactive;
+      }
       state?.breaker.complete(
         ticket,
         isTerminalError(error) || isCrossPlatformLimitError(error)
@@ -197,6 +211,8 @@ export function createSearch(runtime, sessions, { client, playback }) {
       );
       breakerScope?.tickets.delete(channel);
       throw error;
+    } finally {
+      if (ticket?.settled) breakerScope?.context.tickets?.delete(ticket);
     }
   };
 
@@ -312,7 +328,7 @@ export function createSearch(runtime, sessions, { client, playback }) {
   ) => {
     const budget = {
       remaining: state.config.economyMode ? 4 : CROSS_PLATFORM_REQUEST_BUDGET,
-      deadline: Math.min(deadline, Date.now() + CROSS_PLATFORM_TIME_BUDGET),
+      deadline: Math.min(deadline, state.clock() + CROSS_PLATFORM_TIME_BUDGET),
     };
     const requestContext = {
       budget,
@@ -465,7 +481,7 @@ export function createSearch(runtime, sessions, { client, playback }) {
 
     if (firstRecoverableError) throw firstRecoverableError;
 
-    if (budget.remaining <= 0 || budget.deadline - Date.now() <= 0) {
+    if (budget.remaining <= 0 || budget.deadline - state.clock() <= 0) {
       throw pluginError(
         CROSS_PLATFORM_LIMIT_ERROR,
         "ChKSz 跨平台兜底已达到请求或时间上限。",
