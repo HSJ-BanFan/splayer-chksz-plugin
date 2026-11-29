@@ -15,12 +15,15 @@
   "type": "module",
   "scripts": {
     "build": "node scripts/build.mjs",
-    "check": "node --check src/plugin.js && node --check dist/chksz.splayer-source.js",
+    "check": "node --check dist/chksz.splayer-source.js && node scripts/check-src.mjs",
     "check:dist": "node scripts/check-dist.mjs",
     "check:artifact": "node scripts/check-artifact.mjs",
     "test": "node --test"
   },
   "engines": {
     "node": ">=20"
+  },
+  "devDependencies": {
+    "esbuild": "^0.27.7"
   }
 }

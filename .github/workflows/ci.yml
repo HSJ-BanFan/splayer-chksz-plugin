@@ -19,6 +19,9 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 20
+          cache: npm
+      - name: Install locked build dependencies
+        run: npm ci
       - name: Build plugin
         run: npm run build
       - name: Verify tracked distribution artifact unchanged by build
