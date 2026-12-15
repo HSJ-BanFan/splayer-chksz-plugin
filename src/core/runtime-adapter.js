@@ -31,7 +31,7 @@ export const registration = {
       default: "",
       placeholder: "chksz_...",
       description:
-        "可选；不配置时仅可使用已手动开启的第三方免费兜底。仅保存在本机设置中，不要分享配置文件。",
+        "可选；不配置时默认使用波点免费源兜底。仅保存在本机设置中，不要分享配置文件。",
     },
     {
       key: "crossPlatformFallback",
@@ -44,17 +44,17 @@ export const registration = {
     {
       key: "thirdPartyFallback",
       type: "switch",
-      label: "第三方免费源兜底",
-      default: false,
+      label: "波点免费源兜底（酷我接口）",
+      default: true,
       description:
-        "手动开启后会向第三方源发送歌曲 ID 或歌名。不消耗 ChKSz 额度；音质上限依各源而定。请了解此隐私边界后开启。",
+        "默认开启。QQ / 酷狗优先走波点（酷我官方接口），网易云在 ChKSz 不可用或冷却时走波点，检索无损 FLAC / 320k MP3 且不消耗 ChKSz 额度；关闭后仅使用 ChKSz。",
     },
     {
       key: "fallbackChannelOrder",
       type: "text",
       label: "高级：渠道顺序",
       default: "",
-      placeholder: "jianbin",
+      placeholder: "bodian",
       description:
         "逗号分隔渠道 ID；留空按注册顺序。仅在同一阶段、同一层级内重排。",
     },
@@ -63,7 +63,7 @@ export const registration = {
       type: "text",
       label: "高级：禁用渠道",
       default: "",
-      placeholder: "jianbin",
+      placeholder: "bodian",
       description:
         "逗号或换行分隔渠道 ID；禁用后该渠道不会发送任何请求，包括元数据与初始化请求。",
     },

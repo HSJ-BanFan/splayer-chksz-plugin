@@ -3,6 +3,7 @@ import { test } from "node:test";
 
 import { loadPlugin } from "./plugin-host.js";
 import { loadModulePlugin } from "./module-host.js";
+import { makeBodianResponse } from "./bodian-fixtures.js";
 
 const UNAVAILABLE = {
   status: 404,
@@ -19,15 +20,9 @@ const song = (musicInfo = {}, { source = "wy", quality = "hq" } = {}) => ({
   quality,
   musicInfo: { source, ...TRACK, ...musicInfo },
 });
-const landing = (cookie) => ({
-  status: 200,
-  body: `<script>document.cookie="mk_visit=${cookie};path=/;max-age=43200;SameSite=Lax"</script>`,
-});
-const searchResult = (items) => ({ status: 200, body: { code: 200, data: items } });
-
 const loadFallbackHost = (overrides = {}) =>
   loadModulePlugin({
-    settings: { thirdPartyFallback: true, disabledChannels: "jianbin" },
+    settings: { thirdPartyFallback: true, disabledChannels: "bodian" },
     directSearchResponse: LITE_EMPTY,
     response: (url) => (url.pathname === "/api/163_music" ? UNAVAILABLE : EMPTY_SEARCH),
     ...overrides,
@@ -245,26 +240,17 @@ test("continues into an enabled provider after the ChKSz request budget is exhau
   assert.deepEqual(plain(result), resolved);
   assert.deepEqual(provider.calls.map(({ task }) => task.stage), ["same", "cross"]);
   assert.equal(host.requests.length, 9, "one primary request plus eight ChKSz fallback requests");
-  assert.equal(host.jianbinRequests.length, 0, "the disabled built-in provider remains skipped");
+  assert.equal(host.bodianRequests.length, 0, "the disabled built-in provider remains skipped");
 });
 
 test("keeps the built-in provider working next to an injected one", async () => {
-  const t = 1_900_000_000;
-  const playbackUrl = `https://www.jbsou.cn/api.php?get=url&type=wy&id=186109&sign=s1gn&t=${t}`;
+  const playbackUrl = "https://cdn.example.test/bodian.flac";
   const host = loadModulePlugin({
-    settings: { jianbinFallback: true },
+    settings: { thirdPartyFallback: true },
     response: UNAVAILABLE,
-    jianbinResponse: (url, options) =>
-      options?.method === "POST"
-        ? searchResult([{
-          name: "晴天",
-          artist: "周杰伦",
-          songid: "186109",
-          url: `api.php?get=url&type=wy&id=186109&sign=s1gn&t=${t}`,
-        }])
-        : landing("cookie-1"),
+    bodianResponse: makeBodianResponse(),
   });
-  assert.deepEqual([...host.providers].map(({ id }) => id), ["chksz", "jianbin"]);
+  assert.deepEqual([...host.providers].map(({ id }) => id), ["chksz", "bodian"]);
 
   const injected = createFakeProvider({ id: "injected" });
   host.providers.unshift(injected);
@@ -274,5 +260,5 @@ test("keeps the built-in provider working next to an injected one", async () => 
   assert.deepEqual(injected.calls.map(({ task }) => task.stage), ["same"]);
 
   host.providers.shift();
-  assert.deepEqual([...host.providers].map(({ id }) => id), ["chksz", "jianbin"]);
+  assert.deepEqual([...host.providers].map(({ id }) => id), ["chksz", "bodian"]);
 });

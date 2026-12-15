@@ -1,15 +1,15 @@
 /**
  * @name        ChKSz 音源
  * @id          chksz.splayer-source
- * @version     0.9.0
- * @description 为 SPlayer-Next 解析网易云 / QQ 音乐 / 酷狗音源：超清母带、Hi-Res、无损，无版权歌曲自动跨平台兜底
+ * @version     0.10.0
+ * @description 为 SPlayer-Next 解析网易云 / QQ 音乐 / 酷狗音源：超清母带、Hi-Res、无损，默认波点（酷我接口）免费无损兜底，ChKSz 持久化熔断快速失败
  * @author      HSJ-BanFan
  * @homepage    https://github.com/HSJ-BanFan/splayer-chksz-plugin
  * @type        source
  * @grant       network
  * @apiLevel    2
  * @updateUrl   https://raw.githubusercontent.com/HSJ-BanFan/splayer-chksz-plugin/main/dist/chksz.splayer-source.js
- * @changelog   模块化渠道管线；第三方免费兜底需手动开启，支持无 Key 解析、渠道排序与禁用、服务熔断恢复
+ * @changelog   波点（酷我接口）免费无损默认开启：QQ / 酷狗波点优先、网易云 ChKSz 优先，持久化熔断并收紧 QQ / 酷狗超时
  */
 (() => {
   // src/core/errors.js
@@ -204,24 +204,10 @@
       session?.breaker.dispose();
       session = void 0;
     };
-    const savedConsent = runtime.getSetting("thirdPartyFallback");
-    const savedLegacyConsent = runtime.getSetting("jianbinFallback");
-    let migrationActive = empty(savedConsent) && savedLegacyConsent === true;
-    let canObserveConsent = runtime.appVersion === "1.2.1" && runtime.apiLevel >= 5 && typeof runtime.onSettingChange === "function";
-    if (canObserveConsent) {
-      try {
-        const attached = runtime.onSettingChange("thirdPartyFallback", () => {
-          migrationActive = false;
-          invalidate();
-        });
-        if (attached !== void 0) canObserveConsent = false;
-      } catch {
-        canObserveConsent = false;
-      }
-    }
-    if (canObserveConsent)
+    if (typeof runtime.onSettingChange === "function")
       for (const key of [
         "apiKey",
+        "thirdPartyFallback",
         "crossPlatformFallback",
         "directSearchFallback",
         "smartCache",
@@ -237,18 +223,12 @@
         } catch {
         }
       }
-    if (migrationActive && !canObserveConsent)
-      runtime.log?.warn?.(
-        "\u65E7\u7B2C\u4E09\u65B9\u515C\u5E95\u8BBE\u7F6E\u65E0\u6CD5\u5B89\u5168\u8FC1\u79FB\uFF1B\u8BF7\u624B\u52A8\u5F00\u542F thirdPartyFallback\u3002"
-      );
     const persistence = createPersistence(runtime.storage);
     const flag = (key, fallback) => empty(runtime.getSetting(key)) ? fallback : runtime.getSetting(key) === true;
     function readConfig() {
-      const current = runtime.getSetting("thirdPartyFallback");
-      const consent = canObserveConsent && migrationActive && (empty(current) || current === false) ? true : current;
       return {
         apiKey: String(runtime.getSetting("apiKey") ?? "").trim(),
-        thirdPartyFallback: consent === true,
+        thirdPartyFallback: flag("thirdPartyFallback", true),
         crossPlatformFallback: flag("crossPlatformFallback", true),
         directSearchFallback: flag("directSearchFallback", true),
         smartCache: flag("smartCache", true),
@@ -654,11 +634,22 @@
     { stage: "cross", tier: "primary" },
     { stage: "cross", tier: "thirdParty" }
   ];
+  var THIRD_PARTY_FIRST_ROUTES = [
+    { stage: "same", tier: "thirdParty" },
+    { stage: "same", tier: "primary" },
+    { stage: "cross", tier: "primary" },
+    { stage: "cross", tier: "thirdParty" }
+  ];
+  var SOURCE_ROUTES = {
+    tx: THIRD_PARTY_FIRST_ROUTES,
+    kg: THIRD_PARTY_FIRST_ROUTES
+  };
   function createRouter({
     runtime,
     sessions: sessions2,
     providers: providers2,
     routeTable = DEFAULT_ROUTES,
+    sourceRoutes = SOURCE_ROUTES,
     clock = Date.now,
     totalBudget = 18e3,
     totalRequests = 64,
@@ -854,7 +845,8 @@
         const ctx = context(state);
         ctx.source = input.source;
         return bounded(ctx, async () => {
-          for (const slot of routeTable) {
+          const slots = routeTable === DEFAULT_ROUTES ? sourceRoutes[input.source] ?? routeTable : routeTable;
+          for (const slot of slots) {
             if (slot.stage === "cross" && (!state.config.crossPlatformFallback || !track.name))
               continue;
             for (const provider of ordered(state.config, slot.tier)) {
@@ -961,7 +953,7 @@
         label: "ChKSz API Key",
         default: "",
         placeholder: "chksz_...",
-        description: "\u53EF\u9009\uFF1B\u4E0D\u914D\u7F6E\u65F6\u4EC5\u53EF\u4F7F\u7528\u5DF2\u624B\u52A8\u5F00\u542F\u7684\u7B2C\u4E09\u65B9\u514D\u8D39\u515C\u5E95\u3002\u4EC5\u4FDD\u5B58\u5728\u672C\u673A\u8BBE\u7F6E\u4E2D\uFF0C\u4E0D\u8981\u5206\u4EAB\u914D\u7F6E\u6587\u4EF6\u3002"
+        description: "\u53EF\u9009\uFF1B\u4E0D\u914D\u7F6E\u65F6\u9ED8\u8BA4\u4F7F\u7528\u6CE2\u70B9\u514D\u8D39\u6E90\u515C\u5E95\u3002\u4EC5\u4FDD\u5B58\u5728\u672C\u673A\u8BBE\u7F6E\u4E2D\uFF0C\u4E0D\u8981\u5206\u4EAB\u914D\u7F6E\u6587\u4EF6\u3002"
       },
       {
         key: "crossPlatformFallback",
@@ -973,16 +965,16 @@
       {
         key: "thirdPartyFallback",
         type: "switch",
-        label: "\u7B2C\u4E09\u65B9\u514D\u8D39\u6E90\u515C\u5E95",
-        default: false,
-        description: "\u624B\u52A8\u5F00\u542F\u540E\u4F1A\u5411\u7B2C\u4E09\u65B9\u6E90\u53D1\u9001\u6B4C\u66F2 ID \u6216\u6B4C\u540D\u3002\u4E0D\u6D88\u8017 ChKSz \u989D\u5EA6\uFF1B\u97F3\u8D28\u4E0A\u9650\u4F9D\u5404\u6E90\u800C\u5B9A\u3002\u8BF7\u4E86\u89E3\u6B64\u9690\u79C1\u8FB9\u754C\u540E\u5F00\u542F\u3002"
+        label: "\u6CE2\u70B9\u514D\u8D39\u6E90\u515C\u5E95\uFF08\u9177\u6211\u63A5\u53E3\uFF09",
+        default: true,
+        description: "\u9ED8\u8BA4\u5F00\u542F\u3002QQ / \u9177\u72D7\u4F18\u5148\u8D70\u6CE2\u70B9\uFF08\u9177\u6211\u5B98\u65B9\u63A5\u53E3\uFF09\uFF0C\u7F51\u6613\u4E91\u5728 ChKSz \u4E0D\u53EF\u7528\u6216\u51B7\u5374\u65F6\u8D70\u6CE2\u70B9\uFF0C\u68C0\u7D22\u65E0\u635F FLAC / 320k MP3 \u4E14\u4E0D\u6D88\u8017 ChKSz \u989D\u5EA6\uFF1B\u5173\u95ED\u540E\u4EC5\u4F7F\u7528 ChKSz\u3002"
       },
       {
         key: "fallbackChannelOrder",
         type: "text",
         label: "\u9AD8\u7EA7\uFF1A\u6E20\u9053\u987A\u5E8F",
         default: "",
-        placeholder: "jianbin",
+        placeholder: "bodian",
         description: "\u9017\u53F7\u5206\u9694\u6E20\u9053 ID\uFF1B\u7559\u7A7A\u6309\u6CE8\u518C\u987A\u5E8F\u3002\u4EC5\u5728\u540C\u4E00\u9636\u6BB5\u3001\u540C\u4E00\u5C42\u7EA7\u5185\u91CD\u6392\u3002"
       },
       {
@@ -990,7 +982,7 @@
         type: "text",
         label: "\u9AD8\u7EA7\uFF1A\u7981\u7528\u6E20\u9053",
         default: "",
-        placeholder: "jianbin",
+        placeholder: "bodian",
         description: "\u9017\u53F7\u6216\u6362\u884C\u5206\u9694\u6E20\u9053 ID\uFF1B\u7981\u7528\u540E\u8BE5\u6E20\u9053\u4E0D\u4F1A\u53D1\u9001\u4EFB\u4F55\u8BF7\u6C42\uFF0C\u5305\u62EC\u5143\u6570\u636E\u4E0E\u521D\u59CB\u5316\u8BF7\u6C42\u3002"
       },
       {
@@ -1077,6 +1069,8 @@
 
   // src/providers/chksz/policies.js
   var API_BASE_URL = "https://api.chksz.com";
+  var DEFAULT_REQUEST_TIMEOUT = 12e3;
+  var UPSTREAM_DEGRADED_REQUEST_TIMEOUT = 8e3;
   var isAccountError = (error) => /^CHKSZ_(CONFIG_|RATE_LIMITED$|HTTP_(401|402|403|429)$)/.test(
     String(error?.code)
   );
@@ -1498,7 +1492,7 @@
     const performRequestJson = async (endpoint, params, context) => {
       const { budget, deadline, state, globalBudget } = context;
       assertContext(context);
-      let timeout = 2e4;
+      let timeout = ["/api/qq_music", "/api/kugou_music"].includes(endpoint) ? UPSTREAM_DEGRADED_REQUEST_TIMEOUT : DEFAULT_REQUEST_TIMEOUT;
       let timeoutCode = "CHKSZ_REQUEST_TIMEOUT";
       const remainingResolutionTime = Number.isFinite(deadline) ? deadline - state.clock() : Infinity;
       if (remainingResolutionTime <= 0) {
@@ -1516,8 +1510,8 @@
           );
         }
         budget.remaining -= 1;
-        timeout = Math.max(1, Math.min(2e4, remainingTime));
-        timeoutCode = CROSS_PLATFORM_LIMIT_ERROR;
+        if (remainingTime <= timeout) timeoutCode = CROSS_PLATFORM_LIMIT_ERROR;
+        timeout = Math.max(1, Math.min(timeout, remainingTime));
       }
       if (Number.isFinite(remainingResolutionTime)) {
         if (remainingResolutionTime < timeout) {
@@ -2650,533 +2644,376 @@
     };
   }
 
-  // src/providers/jianbin/index.js
-  var jianbinRedactionRules = [
-    { pattern: /(mk_visit=)[^;\s]+/gi, replacement: "$1[REDACTED]" }
+  // src/providers/bodian/md5.js
+  var utf8 = (text) => {
+    const bytes = [];
+    for (let i = 0; i < text.length; i++) {
+      let point = text.charCodeAt(i);
+      if (point >= 55296 && point <= 56319) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 56320 && next <= 57343) {
+          point = 65536 + (point - 55296 << 10) + next - 56320;
+          i++;
+        } else point = 65533;
+      } else if (point >= 56320 && point <= 57343) point = 65533;
+      if (point < 128) bytes.push(point);
+      else if (point < 2048)
+        bytes.push(192 | point >> 6, 128 | point & 63);
+      else if (point < 65536)
+        bytes.push(224 | point >> 12, 128 | point >> 6 & 63, 128 | point & 63);
+      else
+        bytes.push(
+          240 | point >> 18,
+          128 | point >> 12 & 63,
+          128 | point >> 6 & 63,
+          128 | point & 63
+        );
+    }
+    return bytes;
+  };
+  var shifts = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
+  var constants = Array.from({ length: 64 }, (_, i) => Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296) | 0);
+  function md5(value) {
+    const bytes = utf8(String(value));
+    const length = bytes.length;
+    bytes.push(128);
+    while (bytes.length % 64 !== 56) bytes.push(0);
+    const low = length * 8 >>> 0;
+    const high = Math.floor(length / 536870912);
+    for (const word of [low, high])
+      for (let shift = 0; shift < 32; shift += 8) bytes.push(word >>> shift & 255);
+    const hash = [1732584193, 4023233417, 2562383102, 271733878];
+    for (let offset = 0; offset < bytes.length; offset += 64) {
+      const words = Array.from({ length: 16 }, (_, i) => {
+        const j = offset + i * 4;
+        return bytes[j] | bytes[j + 1] << 8 | bytes[j + 2] << 16 | bytes[j + 3] << 24;
+      });
+      let [a, b, c, d] = hash;
+      for (let i = 0; i < 64; i++) {
+        const round = i >> 4;
+        const f = round === 0 ? b & c | ~b & d : round === 1 ? d & b | ~d & c : round === 2 ? b ^ c ^ d : c ^ (b | ~d);
+        const index = round === 0 ? i : round === 1 ? (5 * i + 1) % 16 : round === 2 ? (3 * i + 5) % 16 : 7 * i % 16;
+        const sum = a + f + constants[i] + words[index] | 0;
+        const shift = shifts[round * 4 + i % 4];
+        const next = b + (sum << shift | sum >>> 32 - shift) | 0;
+        a = d;
+        d = c;
+        c = b;
+        b = next;
+      }
+      for (const [i, word] of [a, b, c, d].entries()) hash[i] = hash[i] + word | 0;
+    }
+    return hash.map((word) => [0, 8, 16, 24].map((shift) => (word >>> shift & 255).toString(16).padStart(2, "0")).join("")).join("");
+  }
+
+  // src/providers/bodian/index.js
+  var bodianRedactionRules = [
+    { pattern: /(["']?\b(?:devid|qimei36|sign|token)["']?\s*[:=]\s*["']?)[^&;\s"',}]+/gi, replacement: "$1[REDACTED]" }
   ];
-  function createJianbinProvider(runtime, sessions2, { probe: probe2 }) {
-    const { assertCurrentSession } = sessions2;
-    const requestWithTimeout2 = (url, options, code) => requestWithTimeout(runtime, url, options, code);
-    const { probeDelivery } = probe2;
-    const isFallbackTermination = isTerminalError;
-    const logFallbackCandidateFailure = (provider, id, error) => runtime.log.warn(
-      `${provider.name}\u5019\u9009\uFF08${id}\uFF09\u4E0D\u53EF\u7528\uFF1A${redactSensitiveData(error?.message ?? error)}`
-    );
-    const JIANBIN_BASE_URL = "https://www.jbsou.cn/";
-    const JIANBIN_CHANNEL_KEY = "jianbin";
-    const JIANBIN_CACHE_VERSION = "jianbin:v1";
-    const JIANBIN_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-    const JIANBIN_REQUEST_BUDGET = 6;
-    const JIANBIN_SAME_TYPE_DEADLINE = 4e3;
-    const JIANBIN_CROSS_TYPE_DEADLINE = 6e3;
-    const JIANBIN_BOOTSTRAP_TIMEOUT = 4e3;
-    const JIANBIN_SEARCH_TIMEOUT = 5e3;
-    const JIANBIN_SIGN_TTL_SECONDS = 1700;
-    const JIANBIN_EXPIRY_MARGIN = 6e4;
-    const JIANBIN_COOKIE_TTL = 11 * 60 * 6e4 + 55 * 6e4;
-    const JIANBIN_COOKIE_PATTERN = /document\.cookie\s*=\s*["']mk_visit=([A-Za-z0-9_-]+);/;
-    const JIANBIN_BOOTSTRAP_FAILED_ERROR = "JIANBIN_BOOTSTRAP_FAILED";
-    const JIANBIN_FORBIDDEN_ERROR = "JIANBIN_FORBIDDEN";
-    const JIANBIN_NETWORK_ERROR = "JIANBIN_NETWORK_ERROR";
-    const JIANBIN_INVALID_RESPONSE_ERROR = "JIANBIN_INVALID_RESPONSE";
-    const JIANBIN_INVALID_CANDIDATE_ERROR = "JIANBIN_INVALID_CANDIDATE";
-    const JIANBIN_DELIVERY_UNUSABLE_ERROR = "JIANBIN_DELIVERY_UNUSABLE";
-    const JIANBIN_BUDGET_EXHAUSTED_ERROR = "JIANBIN_BUDGET_EXHAUSTED";
-    const JIANBIN_NOT_FOUND_ERROR = "JIANBIN_NOT_FOUND";
-    const JIANBIN_API_TYPES = {
-      netease: "wy",
-      qq: "qq",
-      kugou: "kg",
-      kuwo: "kw"
-    };
-    const JIANBIN_POLICIES = {
-      wy: {
-        name: "\u714E\u997C\xB7\u7F51\u6613\u4E91",
-        searchType: "netease",
-        idPattern: /^\d+$/,
-        crossTypes: ["kuwo", "qq", "kugou"]
-      },
-      tx: {
-        name: "\u714E\u997C\xB7QQ \u97F3\u4E50",
-        searchType: "qq",
-        idPattern: /^[A-Za-z0-9]{8,20}$/,
-        crossTypes: ["kuwo", "netease", "kugou"]
-      },
-      kg: {
-        name: "\u714E\u997C\xB7\u9177\u72D7",
-        searchType: "kugou",
-        idPattern: /^[0-9A-Fa-f]{32}$/,
-        crossTypes: ["kuwo", "netease", "qq"]
-      }
-    };
-    const createJianbinState = () => ({
-      cookie: null,
-      cookiePending: null,
-      responses: /* @__PURE__ */ new Map()
-    });
-    const jianbinState = (state) => state.providers[JIANBIN_CHANNEL_KEY] ??= createJianbinState();
-    const jianbinCacheId = (searchType, songid) => `${JIANBIN_CACHE_VERSION}:${searchType}:${songid}`;
-    const readJianbinCached = (state, searchType, songid) => state.config.smartCache ? readCache(
-      state.providers.jianbin.responses,
-      jianbinCacheId(searchType, songid)
-    ) : void 0;
-    const writeJianbinCached = (state, searchType, songid, resolution) => {
-      if (!state.config.smartCache) return;
-      writeCache(
-        state.providers.jianbin.responses,
-        jianbinCacheId(searchType, songid),
-        resolution,
-        Math.min(resolution.expire - URL_EXPIRY_MARGIN, Date.now() + CACHE_TTL)
-      );
-    };
-    const isJianbinBudgetError = (error) => error?.code === JIANBIN_BUDGET_EXHAUSTED_ERROR;
-    const isJianbinForbidden = (error) => error?.code === "JIANBIN_HTTP_403" || Number(error?.status) === 403;
-    const isJianbinServiceError = (error) => {
+  var AUDIO_PATH = "/api/play/music/v2/audioUrl";
+  var UNLOCK_URL = "https://bd-api.kuwo.cn/api/service/advert/watch?uid=-1&token=&timestamp=1724306124436&sign=15a676d66285117ad714e8c8371691da";
+  var SEARCH_URL = "https://search.kuwo.cn/r.s?correct=1&vipver=1&stype=comprehensive&encoding=utf8&rformat=json&mobi=1&show_copyright_off=1&searchapi=6&all=";
+  var bodianAudioUrl = (rid, br, timestamp) => {
+    const query = `br=${br}&musicId=${rid}&timestamp=${timestamp}`;
+    const sorted = query.replace(/[^a-zA-Z0-9]/g, "").split("").sort().join("");
+    return `https://bd-api.kuwo.cn${AUDIO_PATH}?${query}&sign=${md5(`kuwotest${sorted}${AUDIO_PATH}`)}`;
+  };
+  var generateDeviceId = () => String(Math.floor(Math.random() * 9e10) + 1e10);
+  var decodeEntities = (value) => textOrEmpty(value).replace(
+    /&(?:amp|lt|gt|quot|#39|apos|nbsp);/g,
+    (entity) => ({
+      "&amp;": "&",
+      "&lt;": "<",
+      "&gt;": ">",
+      "&quot;": '"',
+      "&#39;": "'",
+      "&apos;": "'",
+      "&nbsp;": " "
+    })[entity]
+  );
+  function createBodianProvider(runtime, sessions2, { probe: probe2 }) {
+    const redact = createRedactor(bodianRedactionRules);
+    const classifyError = (error) => {
+      if (isTerminalError(error)) return "terminal";
       const code = String(error?.code ?? "");
-      if (code === JIANBIN_BOOTSTRAP_FAILED_ERROR || code === JIANBIN_FORBIDDEN_ERROR || code === JIANBIN_NETWORK_ERROR || code === JIANBIN_INVALID_RESPONSE_ERROR) {
-        return true;
-      }
-      const status = Number(
-        /^JIANBIN_HTTP_(\d+)$/.exec(code)?.[1] ?? error?.status ?? 0
-      );
-      return status === 429 || status >= 500;
+      if ([
+        "BODIAN_UNLOCK_FAILED",
+        "BODIAN_NETWORK_ERROR",
+        "BODIAN_INVALID_RESPONSE",
+        "BODIAN_HTTP_ERROR",
+        "CHKSZ_REQUEST_TIMEOUT"
+      ].includes(code)) return "service";
+      const status = Number(/^BODIAN_HTTP_(\d+)$/.exec(code)?.[1] ?? 0);
+      return status === 429 || status >= 500 || status >= 400 && status !== 404 ? "service" : "candidate";
     };
-    const spendJianbin = (ctx) => {
-      if (Date.now() >= ctx.deadline) {
+    const clock = (ctx) => ctx.state.clock();
+    const assertActive = (ctx) => {
+      sessions2.assertCurrentSession(ctx.state);
+      if (ctx.owner.expired || clock(ctx) >= ctx.deadline)
+        throw pluginError("CHKSZ_RESOLUTION_TIMEOUT", "SPlayer \u64AD\u653E\u5730\u5740\u89E3\u6790\u5DF2\u8FBE\u5230\u65F6\u95F4\u4E0A\u9650\u3002");
+      if (clock(ctx) >= ctx.stageDeadline)
+        throw pluginError("BODIAN_BUDGET_EXHAUSTED", "\u6CE2\u70B9\u514D\u8D39\u6E90\u515C\u5E95\u5DF2\u8FBE\u5230\u65F6\u95F4\u4E0A\u9650\u3002");
+    };
+    const cached = (ctx, key) => {
+      assertActive(ctx);
+      if (!ctx.state.config.smartCache) return void 0;
+      const entry = ctx.bodian.responses.get(key);
+      if (!entry) return void 0;
+      if (entry.until <= clock(ctx)) {
+        ctx.bodian.responses.delete(key);
+        return void 0;
+      }
+      return entry.value;
+    };
+    const cache = (ctx, key, value, ttl = CACHE_TTL) => {
+      assertActive(ctx);
+      if (!ctx.state.config.smartCache || ttl <= 0) return;
+      const map = ctx.bodian.responses;
+      map.delete(key);
+      while (map.size >= CACHE_LIMIT) map.delete(map.keys().next().value);
+      map.set(key, { value, until: clock(ctx) + ttl });
+    };
+    const timeoutFor = (ctx, step) => Math.max(1, Math.min(step, ctx.stageDeadline - clock(ctx), ctx.deadline - clock(ctx)));
+    const timeoutCode = (ctx, step) => ctx.deadline - clock(ctx) <= Math.min(step, ctx.stageDeadline - clock(ctx)) ? "CHKSZ_RESOLUTION_TIMEOUT" : ctx.stageDeadline - clock(ctx) <= step ? "BODIAN_BUDGET_EXHAUSTED" : "CHKSZ_REQUEST_TIMEOUT";
+    const headers = (ctx) => ({
+      "user-agent": "Dart/2.19 (dart:io)",
+      plat: "ar",
+      channel: "aliopen",
+      devid: ctx.bodian.deviceId,
+      ver: "3.9.0"
+    });
+    const request = async (url, options, ctx, step) => {
+      assertActive(ctx);
+      spendBudget(ctx.budget, () => clock(ctx));
+      spendBudget(ctx.globalBudget, () => clock(ctx));
+      let response;
+      try {
+        response = await requestWithTimeout(runtime, url, {
+          ...options,
+          responseType: "json",
+          timeout: timeoutFor(ctx, step)
+        }, timeoutCode(ctx, step));
+      } catch (error) {
+        assertActive(ctx);
+        if (isTerminalError(error))
+          throw pluginError(error.code || "PLUGIN_CANCELLED", redact(error.message));
+        if (error?.code === "BODIAN_BUDGET_EXHAUSTED") throw error;
         throw pluginError(
-          "CHKSZ_RESOLUTION_TIMEOUT",
-          "SPlayer \u64AD\u653E\u5730\u5740\u89E3\u6790\u5DF2\u8FBE\u5230\u65F6\u95F4\u4E0A\u9650\u3002"
+          isHostRequestTimeoutError(error) || isRequestTimeoutError(error) ? "CHKSZ_REQUEST_TIMEOUT" : "BODIAN_NETWORK_ERROR",
+          `\u6CE2\u70B9\u8BF7\u6C42\u5931\u8D25\uFF1A${redact(error?.message ?? error)}`
         );
       }
-      if (ctx.budget.remaining <= 0 || Date.now() >= ctx.budget.deadline || Date.now() >= ctx.stageDeadline) {
-        throw pluginError(
-          JIANBIN_BUDGET_EXHAUSTED_ERROR,
-          "\u714E\u997C\u514D\u8D39\u6E90\u515C\u5E95\u5DF2\u8FBE\u5230\u8BF7\u6C42\u6216\u65F6\u95F4\u4E0A\u9650\u3002"
-        );
-      }
-      ctx.budget.remaining -= 1;
-      spendBudget(ctx.globalBudget);
-    };
-    const jianbinTimeout = (stepTimeout, ctx) => {
-      const remaining = Math.min(
-        ctx.stageDeadline - Date.now(),
-        ctx.deadline - Date.now(),
-        ctx.budget.deadline - Date.now()
-      );
-      return Math.max(1, Math.min(stepTimeout, remaining));
-    };
-    const throwJianbinFailure = (code, error, timeout) => {
-      if (isHostCancellationError(error)) {
-        const hostCode = typeof error?.code === "string" && error.code ? error.code : "PLUGIN_CANCELLED";
-        throw pluginError(
-          hostCode,
-          redactSensitiveData(error?.message ?? "SPlayer \u5DF2\u53D6\u6D88\u8BF7\u6C42\u3002")
-        );
-      }
-      if (isTerminalError(error)) throw error;
-      if (isHostRequestTimeoutError(error) || isRequestTimeoutError(error)) {
-        throw pluginError(code, `\u714E\u997C\u8BF7\u6C42\u8D85\u65F6\uFF08${timeout} \u6BEB\u79D2\uFF09\u3002`);
-      }
-      throw pluginError(
-        code,
-        `\u714E\u997C\u8BF7\u6C42\u5931\u8D25\uFF1A${redactSensitiveData(error?.message ?? error)}`
-      );
-    };
-    const jianbinHttpError = (response, { bootstrap = false } = {}) => {
+      assertActive(ctx);
       const status = Number(response?.status) || 0;
-      const error = pluginError(
-        bootstrap ? JIANBIN_BOOTSTRAP_FAILED_ERROR : `JIANBIN_HTTP_${status || "ERROR"}`,
-        bootstrap ? `\u714E\u997C\u9996\u9875\u8FD4\u56DE HTTP ${status}\uFF0C\u65E0\u6CD5\u83B7\u53D6 mk_visit\u3002` : `\u714E\u997C\u8BF7\u6C42\u5931\u8D25\uFF08HTTP ${status}\uFF09\u3002`
-      );
-      error.status = status;
-      const seconds = parseRetryAfterSeconds(
-        getHeader(response?.headers, "retry-after")
-      );
-      if (seconds > 0) error.retryAfterSeconds = seconds;
-      return error;
+      if (status < 200 || status >= 300)
+        throw pluginError(
+          `BODIAN_HTTP_${status || "ERROR"}`,
+          `\u6CE2\u70B9\u8BF7\u6C42\u5931\u8D25\uFF08HTTP ${status}\uFF09\u3002`,
+          { status, retryAfterSeconds: parseRetryAfterSeconds(getHeader(response?.headers, "retry-after")) }
+        );
+      const body = parseLooseJson(response?.body);
+      if (!isRecord(body))
+        throw pluginError("BODIAN_INVALID_RESPONSE", "\u6CE2\u70B9\u8FD4\u56DE\u7684\u4E0D\u662F\u6709\u6548 JSON \u5BF9\u8C61\u3002");
+      return body;
     };
-    const waitForJianbinCookie = async (pending, ctx) => {
-      const timeout = jianbinTimeout(JIANBIN_BOOTSTRAP_TIMEOUT, ctx);
+    const waitForUnlock = async (pending, ctx) => {
+      assertActive(ctx);
       let timer;
       try {
-        return await Promise.race([
-          pending,
-          new Promise((_, reject) => {
-            timer = setTimeout(() => {
-              reject(
-                Date.now() >= ctx.deadline ? pluginError(
-                  "CHKSZ_RESOLUTION_TIMEOUT",
-                  "SPlayer \u64AD\u653E\u5730\u5740\u89E3\u6790\u5DF2\u8FBE\u5230\u65F6\u95F4\u4E0A\u9650\u3002"
-                ) : pluginError(
-                  JIANBIN_BUDGET_EXHAUSTED_ERROR,
-                  "\u714E\u997C\u514D\u8D39\u6E90\u515C\u5E95\u5DF2\u8FBE\u5230\u8BF7\u6C42\u6216\u65F6\u95F4\u4E0A\u9650\u3002"
-                )
-              );
-            }, timeout);
-          })
-        ]);
+        await Promise.race([pending, new Promise((_, reject) => {
+          timer = setTimeout(() => reject(pluginError(
+            timeoutCode(ctx, 3e3),
+            "\u7B49\u5F85\u6CE2\u70B9\u89E3\u9501\u5DF2\u8FBE\u5230\u65F6\u95F4\u4E0A\u9650\u3002"
+          )), timeoutFor(ctx, 3e3));
+        })]);
+        assertActive(ctx);
       } finally {
         if (timer !== void 0) clearTimeout(timer);
       }
     };
-    const bootstrapJianbinCookie = async (state, ctx) => {
-      assertCurrentSession(state);
-      const jianbin = jianbinState(state);
-      if (jianbin.cookie && jianbin.cookie.until > Date.now()) {
-        return jianbin.cookie.value;
-      }
-      spendJianbin(ctx);
-      const initiated = !jianbin.cookiePending;
-      if (initiated) {
-        const pending = (async () => {
-          assertCurrentSession(state);
-          let response;
+    const ensureUnlocked = async (ctx) => {
+      assertActive(ctx);
+      const bodian = ctx.bodian;
+      if (bodian.unlockUntil > clock(ctx)) return;
+      const initiated = !bodian.unlockPending;
+      const pending = bodian.unlockPending ?? (() => {
+        const next = (async () => {
+          let body;
           try {
-            response = await requestWithTimeout2(JIANBIN_BASE_URL, {
-              method: "GET",
+            body = await request(UNLOCK_URL, {
+              method: "POST",
               headers: {
-                Referer: JIANBIN_BASE_URL,
-                "User-Agent": JIANBIN_USER_AGENT
+                ...headers(ctx),
+                qimei36: "1e9970cbcdc20a031dee9f37100017e1840e",
+                "content-type": "application/json; charset=utf-8"
               },
-              responseType: "text",
-              timeout: JIANBIN_BOOTSTRAP_TIMEOUT
-            });
+              body: JSON.stringify({ type: 5, subType: 5, musicId: 0, adToken: "" })
+            }, ctx, 3e3);
           } catch (error) {
-            throwJianbinFailure(
-              JIANBIN_BOOTSTRAP_FAILED_ERROR,
-              error,
-              JIANBIN_BOOTSTRAP_TIMEOUT
-            );
-          }
-          assertCurrentSession(state);
-          const status = Number(response?.status) || 0;
-          if (status < 200 || status >= 300)
-            throw jianbinHttpError(response, { bootstrap: true });
-          const text = typeof response?.body === "string" ? response.body : "";
-          const match = JIANBIN_COOKIE_PATTERN.exec(text);
-          if (!match) {
+            if (isTerminalError(error) || error?.code === "BODIAN_BUDGET_EXHAUSTED") throw error;
             throw pluginError(
-              JIANBIN_BOOTSTRAP_FAILED_ERROR,
-              "\u714E\u997C\u9996\u9875\u6CA1\u6709\u8FD4\u56DE mk_visit Cookie\u3002"
+              "BODIAN_UNLOCK_FAILED",
+              `\u6CE2\u70B9\u89E3\u9501\u5931\u8D25\uFF1A${redact(error.message)}`,
+              { retryAfterSeconds: error.retryAfterSeconds }
             );
           }
-          jianbin.cookie = {
-            value: match[1],
-            until: Date.now() + JIANBIN_COOKIE_TTL
-          };
-          return match[1];
+          if (body.code !== 200) throw pluginError("BODIAN_UNLOCK_FAILED", "\u6CE2\u70B9\u672A\u6210\u529F\u89E3\u9501\u4F1A\u8BDD\u3002");
+          const expireTime = Math.max(120, Math.min(1800, Number(body?.data?.expireTime) || 1800));
+          assertActive(ctx);
+          bodian.unlockUntil = clock(ctx) + expireTime * 1e3 - 6e4;
         })().finally(() => {
-          if (jianbin.cookiePending === pending) jianbin.cookiePending = null;
+          if (bodian.unlockPending === next) bodian.unlockPending = null;
         });
-        jianbin.cookiePending = pending;
-      }
+        bodian.unlockPending = next;
+        return next;
+      })();
       try {
-        const cookie = await waitForJianbinCookie(jianbin.cookiePending, ctx);
-        assertCurrentSession(state);
-        return cookie;
+        await waitForUnlock(pending, ctx);
       } catch (error) {
-        if (!initiated && isHostCancellationError(error))
-          return bootstrapJianbinCookie(state, ctx);
+        assertActive(ctx);
+        if (!initiated && bodian.unlockPending !== pending && (isHostCancellationError(error) || error?.code === "CHKSZ_RESOLUTION_TIMEOUT" || error?.code === "BODIAN_BUDGET_EXHAUSTED"))
+          return ensureUnlocked(ctx);
         throw error;
       }
     };
-    const jianbinResponseBody = (response) => {
-      const status = Number(response?.status) || 0;
-      if (status < 200 || status >= 300) {
-        throw jianbinHttpError(response);
+    const searchCandidates = async (track, ctx) => {
+      const keyword = trackMatcher.keyword(track);
+      const key = `bodian:search:v1:${keyword}`;
+      let candidates = cached(ctx, key);
+      if (candidates === void 0) {
+        const body = await request(`${SEARCH_URL}${encodeURIComponent(keyword)}`, { method: "GET" }, ctx, 3500);
+        const page = Array.isArray(body.content) && body.content.find((item) => Array.isArray(item?.musicpage?.abslist));
+        if (!page) throw pluginError("BODIAN_INVALID_RESPONSE", "\u6CE2\u70B9\u8FD4\u56DE\u7684\u6B4C\u66F2\u5217\u8868\u7ED3\u6784\u65E0\u6548\u3002");
+        candidates = page.musicpage.abslist.filter(isRecord).map((item) => ({
+          rid: String(item.MUSICRID ?? "").replace(/^MUSIC_/, ""),
+          name: decodeEntities(item.SONGNAME),
+          singer: decodeEntities(item.ARTIST),
+          interval: Number(item.DURATION) || void 0
+        })).filter((item) => /^\d+$/.test(item.rid) && item.name);
+        cache(ctx, key, candidates, candidates.length ? CACHE_TTL : UNAVAILABLE_TTL);
       }
-      const body = parseLooseJson(response?.body);
-      if (!isRecord(body)) {
-        throw pluginError(
-          JIANBIN_INVALID_RESPONSE_ERROR,
-          "\u714E\u997C\u8FD4\u56DE\u7684\u4E0D\u662F\u6709\u6548 JSON \u5BF9\u8C61\u3002"
-        );
-      }
-      const code = Number(body.code);
-      if (code === 403) {
-        const error = pluginError("JIANBIN_HTTP_403", "\u714E\u997C\u62D2\u7EDD\u8BBF\u95EE\uFF08403\uFF09\u3002");
-        error.status = 403;
-        throw error;
-      }
-      if (code === 404) {
-        throw pluginError(JIANBIN_NOT_FOUND_ERROR, "\u714E\u997C\u6CA1\u6709\u627E\u5230\u76F8\u5173\u4FE1\u606F\u3002");
-      }
-      if (code !== 200) {
-        throw pluginError(
-          JIANBIN_INVALID_RESPONSE_ERROR,
-          `\u714E\u997C\u8FD4\u56DE\u9519\u8BEF\u7801 ${Number.isFinite(code) ? code : "invalid"}\u3002`
-        );
-      }
-      return body;
+      const hasDuration = parseDurationSeconds(track.interval) > 0;
+      return candidates.map((candidate) => ({ candidate, score: trackMatcher.score(
+        track,
+        candidate,
+        { requireDuration: hasDuration, requireDurationForRelaxed: hasDuration }
+      ) })).filter(({ score }) => score > 0).sort((a, b) => b.score - a.score).slice(0, ctx.state.config.economyMode ? 1 : CROSS_PLATFORM_MAX_CANDIDATES).map(({ candidate }) => candidate);
     };
-    const jianbinRequest = async (body, state, ctx, kind) => {
-      assertCurrentSession(state);
-      const cookie = await bootstrapJianbinCookie(state, ctx);
-      assertCurrentSession(state);
-      spendJianbin(ctx);
-      const stepTimeout = kind === "bootstrap" ? JIANBIN_BOOTSTRAP_TIMEOUT : JIANBIN_SEARCH_TIMEOUT;
-      const timeout = jianbinTimeout(stepTimeout, ctx);
-      let response;
-      try {
-        response = await requestWithTimeout2(JIANBIN_BASE_URL, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-            Referer: JIANBIN_BASE_URL,
-            "User-Agent": JIANBIN_USER_AGENT,
-            // 站点仅对 XHR 形态的 POST 返回 JSON；缺少该头时返回 200 HTML。
-            "X-Requested-With": "XMLHttpRequest",
-            Cookie: `mk_visit=${cookie}`
-          },
-          body,
-          responseType: "json",
-          timeout
-        });
-      } catch (error) {
-        throwJianbinFailure(JIANBIN_NETWORK_ERROR, error, timeout);
-      }
-      assertCurrentSession(state);
-      try {
-        return jianbinResponseBody(response);
-      } catch (error) {
-        if (isJianbinForbidden(error)) error.jianbinCookie = cookie;
-        throw error;
-      }
-    };
-    const jianbinCandidates = (body) => {
-      const list = body?.data;
-      if (!Array.isArray(list)) {
-        throw pluginError(
-          JIANBIN_INVALID_RESPONSE_ERROR,
-          "\u714E\u997C\u8FD4\u56DE\u7684\u6B4C\u66F2\u5217\u8868\u7ED3\u6784\u65E0\u6548\u3002"
-        );
-      }
-      return list.filter(isRecord).map((item) => ({
-        name: textOrEmpty(item.name),
-        singer: textOrEmpty(item.artist),
-        songid: typeof item.songid === "string" ? textOrEmpty(item.songid) : typeof item.songid === "number" && Number.isFinite(item.songid) ? String(item.songid) : "",
-        url: textOrEmpty(item.url)
-      })).filter((item) => item.name && item.songid && item.url);
-    };
-    const jianbinSearchByType = async (type, filter, input, state, ctx) => {
-      const body = `input=${encodeURIComponent(input)}&filter=${filter}&type=${type}&page=1`;
-      try {
-        return jianbinCandidates(
-          await jianbinRequest(body, state, ctx, "search")
-        );
-      } catch (error) {
-        if (error?.code === JIANBIN_NOT_FOUND_ERROR) {
-          runtime.log.debug(`\u714E\u997C\u641C\u7D22\u65E0\u7ED3\u679C\uFF1A${type} ${filter} ${input}`);
-          return [];
+    const resolveCandidate = async (candidate, tier, ctx) => {
+      const key = `bodian:url:v1:${candidate.rid}:${tier.br}`;
+      const hit = cached(ctx, key);
+      if (hit) return { ...hit };
+      await ensureUnlocked(ctx);
+      const usedUnlockUntil = ctx.bodian.unlockUntil;
+      const fetchAudio = () => request(
+        bodianAudioUrl(candidate.rid, tier.br, clock(ctx)),
+        { method: "GET", headers: { ...headers(ctx), "X-Forwarded-For": "1.0.1.114" } },
+        ctx,
+        3500
+      );
+      let body = await fetchAudio();
+      if (body.code === 20018) {
+        if (!ctx.unlockRetried) {
+          ctx.unlockRetried = true;
+          if (ctx.bodian.unlockUntil === usedUnlockUntil) ctx.bodian.unlockUntil = 0;
+          await ensureUnlocked(ctx);
+          body = await fetchAudio();
         }
-        if (!isJianbinForbidden(error)) throw error;
-        if (ctx.forbiddenRetried) {
-          throw pluginError(
-            JIANBIN_FORBIDDEN_ERROR,
-            "\u714E\u997C\u62D2\u7EDD\u8BBF\u95EE\uFF08HTTP 403\uFF09\uFF0C\u5237\u65B0 mk_visit \u4E00\u6B21\u540E\u4ECD\u88AB\u62D2\u7EDD\u3002"
-          );
-        }
-        ctx.forbiddenRetried = true;
-        const jianbin = jianbinState(state);
-        if (jianbin.cookie?.value === error.jianbinCookie) jianbin.cookie = null;
+        if (body.code === 20018) throw pluginError("BODIAN_UNLOCK_FAILED", "\u6CE2\u70B9\u91CD\u8BD5\u89E3\u9501\u540E\u4ECD\u62D2\u7EDD\u64AD\u653E\u3002");
+      }
+      if (body.code !== 200)
+        throw pluginError("BODIAN_NO_URL", "\u6CE2\u70B9\u6CA1\u6709\u8FD4\u56DE\u5019\u9009\u64AD\u653E\u5730\u5740\u3002");
+      const data = body.data;
+      const validUrl = (value, httpsOnly = false) => {
+        const text = textOrEmpty(value);
+        if (!(httpsOnly ? /^https:\/\//i : /^https?:\/\//i).test(text)) return "";
         try {
-          return jianbinCandidates(
-            await jianbinRequest(body, state, ctx, "search")
-          );
-        } catch (retryError) {
-          if (!isJianbinForbidden(retryError)) throw retryError;
-          throw pluginError(
-            JIANBIN_FORBIDDEN_ERROR,
-            "\u714E\u997C\u62D2\u7EDD\u8BBF\u95EE\uFF08HTTP 403\uFF09\uFF0C\u5237\u65B0 mk_visit \u4E00\u6B21\u540E\u4ECD\u88AB\u62D2\u7EDD\u3002"
-          );
+          return new URL(text).hostname ? text : "";
+        } catch {
+          return "";
         }
-      }
-    };
-    const jianbinLookupById = async (searchType, id, state, ctx) => {
-      const candidates = await jianbinSearchByType(
-        searchType,
-        "id",
-        id,
-        state,
-        ctx
-      );
-      const hits = candidates.filter(
-        (candidate) => candidate.songid === id && candidate.name
-      );
-      if (!hits.length) {
-        runtime.log.warn(`\u714E\u997C ID \u76F4\u67E5\u6CA1\u6709\u8FD4\u56DE ${id} \u5BF9\u5E94\u7684\u6B4C\u66F2\u3002`);
-      }
-      return hits;
-    };
-    const jianbinResolveCandidate = (candidate, apiType) => {
-      const raw = textOrEmpty(candidate?.url);
-      let url;
-      try {
-        url = new URL(raw, JIANBIN_BASE_URL);
-      } catch {
-        throw pluginError(
-          JIANBIN_INVALID_CANDIDATE_ERROR,
-          "\u714E\u997C\u8FD4\u56DE\u7684\u64AD\u653E\u5730\u5740\u4E0D\u662F\u6709\u6548 URL\u3002"
-        );
-      }
-      const params = url.searchParams;
-      const t = Number(params.get("t"));
-      const valid = url.protocol === "https:" && url.host === "www.jbsou.cn" && url.pathname === "/api.php" && params.get("get") === "url" && params.get("type") === JIANBIN_API_TYPES[apiType] && params.get("id") === candidate.songid && Boolean(params.get("sign")) && Number.isInteger(t) && t > 0;
-      if (!valid) {
-        throw pluginError(
-          JIANBIN_INVALID_CANDIDATE_ERROR,
-          `\u714E\u997C\u8FD4\u56DE\u7684\u64AD\u653E\u5730\u5740\u4E0D\u7B26\u5408\u9884\u671F\uFF08${redactSensitiveData(raw)}\uFF09\u3002`
-        );
-      }
-      return {
-        url: url.toString(),
-        expire: (t + JIANBIN_SIGN_TTL_SECONDS) * 1e3 - JIANBIN_EXPIRY_MARGIN,
-        quality: "hq"
       };
+      const url = validUrl(data?.audioHttpsUrl, true) || validUrl(data?.audioUrl);
+      if (!url) throw pluginError("BODIAN_NO_URL", "\u6CE2\u70B9\u5019\u9009\u6CA1\u6709\u6709\u6548\u7684\u64AD\u653E\u76F4\u94FE\u3002");
+      if (ctx.state.config.verifyDelivery) {
+        assertActive(ctx);
+        if (readCache(ctx.state.probes, url) === void 0) spendBudget(ctx.budget, () => clock(ctx));
+        const unusable = await probe2.probeDelivery(
+          url,
+          ctx.state,
+          Math.min(ctx.stageDeadline, ctx.deadline),
+          { strict: true, globalBudget: ctx.globalBudget }
+        );
+        assertActive(ctx);
+        if (unusable) throw pluginError("BODIAN_DELIVERY_UNUSABLE", unusable);
+      }
+      const format = textOrEmpty(data?.format).toLowerCase();
+      const bitrate = Number(data?.bitrate);
+      const hasQuality = format || data?.bitrate !== void 0 && data?.bitrate !== null && data?.bitrate !== "";
+      const quality = format === "flac" || bitrate >= 1e3 ? "lossless" : hasQuality ? "hq" : tier.quality;
+      const resolution = { url, quality };
+      const expire = Number(data?.expire ?? body.expire);
+      if (Number.isFinite(expire) && expire > 0) {
+        const until = expire < 1e12 ? expire * 1e3 : expire;
+        if (until > clock(ctx)) resolution.expire = until;
+      }
+      cache(ctx, key, resolution, resolution.expire ? Math.min(CACHE_TTL, resolution.expire - URL_EXPIRY_MARGIN - clock(ctx)) : CACHE_TTL);
+      return { ...resolution };
     };
-    const jianbinMatchesTrack = async (searchType, track, state, ctx) => {
-      const title = textOrEmpty(track.name).slice(0, SEARCH_KEYWORD_MAX_LENGTH);
-      if (!title || !splitArtists(track.singer).length) return [];
-      const candidates = await jianbinSearchByType(
-        searchType,
-        "name",
-        title,
+    const resolveUrl = async (task, context) => {
+      if (!task.track?.name) return null;
+      const { state, deadline, globalBudget } = context;
+      const stageDeadline = Math.min(deadline, state.clock() + 5e3);
+      const ctx = {
         state,
-        ctx
-      );
-      return candidates.filter(
-        (candidate) => trackMatcher.score(track, candidate, { requireSinger: true }) === 2
-      );
-    };
-    const resolveJianbinCandidates = async (candidates, searchType, state, ctx) => {
-      const limit = state.config.economyMode ? 1 : CROSS_PLATFORM_MAX_CANDIDATES;
-      let attempted = 0;
-      for (const candidate of candidates) {
-        try {
-          const resolution = jianbinResolveCandidate(candidate, searchType);
-          if (attempted >= limit) break;
-          attempted += 1;
-          const cached = readJianbinCached(state, searchType, candidate.songid);
-          if (cached) {
-            runtime.log.debug(`\u714E\u997C\u590D\u7528\u7F13\u5B58\uFF1A${searchType} ${candidate.songid}`);
-            return { ...cached };
+        deadline,
+        globalBudget,
+        owner: context,
+        stageDeadline,
+        bodian: state.providers.bodian,
+        unlockRetried: false,
+        budget: { remaining: state.config.economyMode ? 4 : 6, deadline: stageDeadline, code: "BODIAN_BUDGET_EXHAUSTED" }
+      };
+      context.private.set("bodian", ctx);
+      assertActive(ctx);
+      const tiers = ["hi-res", "lossless"].includes(task.quality) ? [{ br: "2000kflac", quality: "lossless" }, { br: "320kmp3", quality: "hq" }] : [{ br: "320kmp3", quality: "hq" }];
+      let lastError;
+      for (const candidate of await searchCandidates(task.track, ctx)) {
+        for (const tier of tiers) {
+          try {
+            const resolution = await resolveCandidate(candidate, tier, ctx);
+            runtime.log.info(`\u300A${task.track.name || task.id}\u300B\u5DF2\u7531\u6CE2\u70B9\u515C\u5E95\u89E3\u6790\uFF08\u6765\u6E90 ${task.source}\uFF0Crid ${candidate.rid}\uFF09\uFF0C\u4EA4\u4ED8\u97F3\u8D28 ${resolution.quality}\u3002`);
+            return resolution;
+          } catch (error) {
+            if (classifyError(error) !== "candidate" || error?.code === "BODIAN_BUDGET_EXHAUSTED") throw error;
+            lastError = error;
+            runtime.log.warn(`\u6CE2\u70B9\u5019\u9009\uFF08${candidate.rid}\uFF09\u4E0D\u53EF\u7528\uFF1A${redact(error?.message ?? error)}`);
           }
-          if (state.config.verifyDelivery) {
-            if (readCache(state.probes, resolution.url) === void 0)
-              spendJianbin(ctx);
-            const unusable = await probeDelivery(
-              resolution.url,
-              state,
-              Math.min(ctx.stageDeadline, ctx.deadline),
-              { strict: true }
-            );
-            if (unusable)
-              throw pluginError(JIANBIN_DELIVERY_UNUSABLE_ERROR, unusable);
-          }
-          writeJianbinCached(state, searchType, candidate.songid, resolution);
-          runtime.log.debug(`\u714E\u997C ${searchType} \u547D\u4E2D\u5019\u9009 ${candidate.songid}\u3002`);
-          return resolution;
-        } catch (error) {
-          if (isFallbackTermination(error) || isJianbinBudgetError(error) || isJianbinServiceError(error)) {
-            throw error;
-          }
-          logFallbackCandidateFailure(jianbinProvider, candidate.songid, error);
         }
       }
+      if (lastError) throw lastError;
       return null;
     };
-    const resolveJianbinSameType = async (policy, track, id, state, ctx) => {
-      ctx.stageDeadline = Math.min(
-        ctx.deadline,
-        Date.now() + JIANBIN_SAME_TYPE_DEADLINE
-      );
-      const { searchType } = policy;
-      if (policy.idPattern.test(String(id))) {
-        const cached = readJianbinCached(state, searchType, String(id));
-        if (cached) {
-          runtime.log.debug(`\u714E\u997C\u590D\u7528\u7F13\u5B58\uFF1A${searchType} ${id}`);
-          return { ...cached };
-        }
-        return resolveJianbinCandidates(
-          await jianbinLookupById(searchType, String(id), state, ctx),
-          searchType,
-          state,
-          ctx
-        );
-      }
-      return resolveJianbinCandidates(
-        await jianbinMatchesTrack(searchType, track, state, ctx),
-        searchType,
-        state,
-        ctx
-      );
-    };
-    const resolveJianbinCrossType = async (policy, track, state, ctx) => {
-      ctx.stageDeadline = Math.min(
-        ctx.deadline,
-        Date.now() + JIANBIN_CROSS_TYPE_DEADLINE
-      );
-      for (const searchType of policy.crossTypes) {
-        const result = await resolveJianbinCandidates(
-          await jianbinMatchesTrack(searchType, track, state, ctx),
-          searchType,
-          state,
-          ctx
-        );
-        if (result) return result;
-      }
-      return null;
-    };
-    const jianbinProvider = {
-      id: JIANBIN_CHANNEL_KEY,
-      name: "\u714E\u997C",
+    return {
+      id: "bodian",
+      name: "\u6CE2\u70B9",
       tier: "thirdParty",
-      stages: ["same", "cross"],
-      supportedSources: Object.keys(JIANBIN_POLICIES),
-      createState: createJianbinState,
-      redactionRules: jianbinRedactionRules,
+      stages: ["same"],
+      supportedSources: ["wy", "tx", "kg"],
+      redactionRules: bodianRedactionRules,
+      createState: () => ({ deviceId: generateDeviceId(), unlockUntil: 0, unlockPending: null, responses: /* @__PURE__ */ new Map() }),
       checkAvailability: () => ({ ok: true }),
-      classifyError: (error) => isTerminalError(error) ? "terminal" : isJianbinServiceError(error) ? "service" : "candidate",
-      capabilities: {
-        async resolveUrl(task, context) {
-          const { state } = context;
-          const ctx = context.private.get(JIANBIN_CHANNEL_KEY) ?? {
-            state,
-            deadline: context.deadline,
-            stageDeadline: context.deadline,
-            globalBudget: context.globalBudget,
-            budget: {
-              remaining: state.config.economyMode ? 3 : JIANBIN_REQUEST_BUDGET,
-              deadline: context.deadline
-            },
-            forbiddenRetried: false
-          };
-          context.private.set(JIANBIN_CHANNEL_KEY, ctx);
-          const policy = JIANBIN_POLICIES[task.source];
-          const result = task.stage === "same" ? await resolveJianbinSameType(
-            policy,
-            task.track,
-            task.id,
-            state,
-            ctx
-          ) : await resolveJianbinCrossType(policy, task.track, state, ctx);
-          if (result)
-            runtime.log.info(
-              `\u300A${task.track.name || task.id}\u300B\u5DF2\u7531\u714E\u997C\u514D\u8D39\u6E90\u89E3\u6790\uFF08\u6765\u6E90 ${task.source}\uFF09\uFF0C\u4EA4\u4ED8\u97F3\u8D28 ${result.quality}\u3002`
-            );
-          return result;
-        }
-      }
+      classifyError,
+      capabilities: { resolveUrl }
     };
-    return jianbinProvider;
   }
 
   // src/providers/registry.js
   var createDefaultProviders = (runtime, sessions2, shared) => {
-    registerRedactionRules([...chkszRedactionRules, ...jianbinRedactionRules]);
+    registerRedactionRules([...chkszRedactionRules, ...bodianRedactionRules]);
     return validateProviders([
       createChkszProvider(runtime, sessions2, shared),
-      createJianbinProvider(runtime, sessions2, shared)
+      createBodianProvider(runtime, sessions2, shared)
     ]);
   };
 

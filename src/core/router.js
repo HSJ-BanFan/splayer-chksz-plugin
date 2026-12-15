@@ -10,11 +10,22 @@ export const DEFAULT_ROUTES = [
   { stage: "cross", tier: "primary" },
   { stage: "cross", tier: "thirdParty" },
 ];
+const THIRD_PARTY_FIRST_ROUTES = [
+  { stage: "same", tier: "thirdParty" },
+  { stage: "same", tier: "primary" },
+  { stage: "cross", tier: "primary" },
+  { stage: "cross", tier: "thirdParty" },
+];
+export const SOURCE_ROUTES = {
+  tx: THIRD_PARTY_FIRST_ROUTES,
+  kg: THIRD_PARTY_FIRST_ROUTES,
+};
 export function createRouter({
   runtime,
   sessions,
   providers,
   routeTable = DEFAULT_ROUTES,
+  sourceRoutes = SOURCE_ROUTES,
   clock = Date.now,
   totalBudget = 18_000,
   totalRequests = 64,
@@ -238,7 +249,11 @@ export function createRouter({
       const ctx = context(state);
       ctx.source = input.source;
       return bounded(ctx, async () => {
-        for (const slot of routeTable) {
+        const slots =
+          routeTable === DEFAULT_ROUTES
+            ? (sourceRoutes[input.source] ?? routeTable)
+            : routeTable;
+        for (const slot of slots) {
           if (
             slot.stage === "cross" &&
             (!state.config.crossPlatformFallback || !track.name)
