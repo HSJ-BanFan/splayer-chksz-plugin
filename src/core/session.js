@@ -17,29 +17,10 @@ export function createSessions(runtime, providers, { clock = Date.now } = {}) {
     session?.breaker.dispose();
     session = undefined;
   };
-  // register() inserts defaults into SPlayer's cache. Preserve saved provenance first.
-  const savedConsent = runtime.getSetting("thirdPartyFallback");
-  const savedLegacyConsent = runtime.getSetting("jianbinFallback");
-  let migrationActive = empty(savedConsent) && savedLegacyConsent === true;
-  // 1.2.1's keyed hook and update-before-notify ordering were verified against the installed host.
-  let canObserveConsent =
-    runtime.appVersion === "1.2.1" &&
-    runtime.apiLevel >= 5 &&
-    typeof runtime.onSettingChange === "function";
-  if (canObserveConsent) {
-    try {
-      const attached = runtime.onSettingChange("thirdPartyFallback", () => {
-        migrationActive = false;
-        invalidate();
-      });
-      if (attached !== undefined) canObserveConsent = false;
-    } catch {
-      canObserveConsent = false;
-    }
-  }
-  if (canObserveConsent)
+  if (typeof runtime.onSettingChange === "function")
     for (const key of [
       "apiKey",
+      "thirdPartyFallback",
       "crossPlatformFallback",
       "directSearchFallback",
       "smartCache",
@@ -56,27 +37,15 @@ export function createSessions(runtime, providers, { clock = Date.now } = {}) {
         /* Configuration reads still detect changes on older hooks. */
       }
     }
-  if (migrationActive && !canObserveConsent)
-    runtime.log?.warn?.(
-      "旧第三方兜底设置无法安全迁移；请手动开启 thirdPartyFallback。",
-    );
   const persistence = createPersistence(runtime.storage);
   const flag = (key, fallback) =>
     empty(runtime.getSetting(key))
       ? fallback
       : runtime.getSetting(key) === true;
   function readConfig() {
-    const current = runtime.getSetting("thirdPartyFallback");
-    // Without notifications, an inserted false and a later explicit false are indistinguishable.
-    const consent =
-      canObserveConsent &&
-      migrationActive &&
-      (empty(current) || current === false)
-        ? true
-        : current;
     return {
       apiKey: String(runtime.getSetting("apiKey") ?? "").trim(),
-      thirdPartyFallback: consent === true,
+      thirdPartyFallback: flag("thirdPartyFallback", true),
       crossPlatformFallback: flag("crossPlatformFallback", true),
       directSearchFallback: flag("directSearchFallback", true),
       smartCache: flag("smartCache", true),

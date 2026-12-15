@@ -2,6 +2,8 @@ import { pluginError } from "../../core/errors.js";
 import { SEARCH_RESULT_LIMIT } from "../../core/matcher.js";
 import { isRecord, textOrEmpty, CACHE_TTL } from "../../core/utils.js";
 export const API_BASE_URL = "https://api.chksz.com";
+export const DEFAULT_REQUEST_TIMEOUT = 12_000;
+export const UPSTREAM_DEGRADED_REQUEST_TIMEOUT = 8_000;
 
 export const isAccountError = (error) =>
   /^CHKSZ_(CONFIG_|RATE_LIMITED$|HTTP_(401|402|403|429)$)/.test(

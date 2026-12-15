@@ -1,15 +1,15 @@
 import { createChkszProvider, chkszRedactionRules } from "./chksz/index.js";
 import {
-  createJianbinProvider,
-  jianbinRedactionRules,
-} from "./jianbin/index.js";
+  createBodianProvider,
+  bodianRedactionRules,
+} from "./bodian/index.js";
 import { registerRedactionRules } from "../core/utils.js";
 import { validateProviders } from "./contract.js";
 
 export const createDefaultProviders = (runtime, sessions, shared) => {
-  registerRedactionRules([...chkszRedactionRules, ...jianbinRedactionRules]);
+  registerRedactionRules([...chkszRedactionRules, ...bodianRedactionRules]);
   return validateProviders([
     createChkszProvider(runtime, sessions, shared),
-    createJianbinProvider(runtime, sessions, shared),
+    createBodianProvider(runtime, sessions, shared),
   ]);
 };

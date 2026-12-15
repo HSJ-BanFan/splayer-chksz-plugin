@@ -7,6 +7,8 @@ import {
 } from "../../core/errors.js";
 import {
   API_BASE_URL,
+  DEFAULT_REQUEST_TIMEOUT,
+  UPSTREAM_DEGRADED_REQUEST_TIMEOUT,
   CROSS_PLATFORM_LIMIT_ERROR,
   RATE_LIMIT_ERROR,
   NETWORK_ERROR,
@@ -234,7 +236,9 @@ export function createChkszClient(runtime, sessions) {
   ) => {
     const { budget, deadline, state, globalBudget } = context;
     assertContext(context);
-    let timeout = 20_000;
+    let timeout = ["/api/qq_music", "/api/kugou_music"].includes(endpoint)
+      ? UPSTREAM_DEGRADED_REQUEST_TIMEOUT
+      : DEFAULT_REQUEST_TIMEOUT;
     let timeoutCode = "CHKSZ_REQUEST_TIMEOUT";
     const remainingResolutionTime = Number.isFinite(deadline)
       ? deadline - state.clock()
@@ -255,8 +259,8 @@ export function createChkszClient(runtime, sessions) {
         );
       }
       budget.remaining -= 1;
-      timeout = Math.max(1, Math.min(20_000, remainingTime));
-      timeoutCode = CROSS_PLATFORM_LIMIT_ERROR;
+      if (remainingTime <= timeout) timeoutCode = CROSS_PLATFORM_LIMIT_ERROR;
+      timeout = Math.max(1, Math.min(timeout, remainingTime));
     }
     if (Number.isFinite(remainingResolutionTime)) {
       if (remainingResolutionTime < timeout) {

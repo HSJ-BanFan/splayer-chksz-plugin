@@ -15,7 +15,7 @@ export const loadPlugin = ({
   response,
   probeResponse,
   directSearchResponse,
-  jianbinResponse,
+  bodianResponse,
   now = () => Date.now(),
   timers = { setTimeout, clearTimeout },
   sourceText = pluginSource,
@@ -30,7 +30,7 @@ export const loadPlugin = ({
   const requests = [];
   const deliveryProbes = [];
   const directSearches = [];
-  const jianbinRequests = [];
+  const bodianRequests = [];
   const hostRequests = [];
   const logs = [];
   const settings = { apiKey, ...settingOverrides };
@@ -71,14 +71,13 @@ export const loadPlugin = ({
           ? response(parsedUrl, options)
           : response;
       }
-      // 煎饼（免费兜底源）单独记账；默认返回快速 503，让既有测试的请求序列与预算保持不变，
-      // 要模拟煎饼可用就传 jianbinResponse。
-      if (parsedUrl.host === "www.jbsou.cn") {
-        jianbinRequests.push(entry);
-        if (jianbinResponse === undefined) return { status: 503, body: "" };
-        return typeof jianbinResponse === "function"
-          ? jianbinResponse(parsedUrl, options)
-          : jianbinResponse;
+      // 波点检索与直链单独记账；未模拟时快速 503，保留 ChKSz 测试的原有请求序列。
+      if (["search.kuwo.cn", "bd-api.kuwo.cn"].includes(parsedUrl.host)) {
+        bodianRequests.push(entry);
+        if (bodianResponse === undefined) return { status: 503, body: "" };
+        return typeof bodianResponse === "function"
+          ? bodianResponse(parsedUrl, options)
+          : bodianResponse;
       }
       // 备用搜索打的是 QQ 音乐等公开接口，不是 ChKSz；单独记账，默认当作不可用，
       // 这样既有测试的 `requests` 和错误语义都不变，要模拟命中就传 directSearchResponse。
@@ -118,7 +117,7 @@ export const loadPlugin = ({
     requests,
     deliveryProbes,
     directSearches,
-    jianbinRequests,
+    bodianRequests,
     hostRequests,
     logs,
     runtime: splayer,

@@ -36,26 +36,15 @@ const settings = {
   directSearchFallback: false,
   crossPlatformFallback: false,
 };
-const jianbin = (url, options) =>
-  options?.method === "POST"
-    ? {
-        status: 200,
-        body: {
-          code: 200,
-          data: [
-            {
-              name: "Song",
-              artist: "Artist",
-              songid: "free",
-              url: "api.php?get=url&type=wy&id=free&sign=TEST&t=1900000120",
-            },
-          ],
-        },
-      }
-    : {
-        status: 200,
-        body: '<script>document.cookie="mk_visit=test;path=/";location.reload()<\/script>',
-      };
+const bodian = (url) => ({
+  status: 200,
+  body: url.host === "search.kuwo.cn"
+    ? { content: [{ musicpage: { abslist: [{ MUSICRID: "MUSIC_123",
+      SONGNAME: "Song", ARTIST: "Artist" }] } }] }
+    : url.pathname.endsWith("/watch")
+      ? { code: 200, data: { expireTime: 1800 } }
+      : { code: 200, data: { audioHttpsUrl: "https://cdn.example.test/bodian.flac", format: "flac" } },
+});
 function manualClock() {
   let now = START,
     id = 0;
@@ -84,7 +73,7 @@ function manualClock() {
     },
   };
 }
-for (const provider of ["jianbin", "chksz:account"]) {
+for (const provider of ["bodian", "chksz:account"]) {
   test(`L3-1 built reload honors async persisted ${provider} before BOTH songs`, async () => {
     let now = START;
     const values = new Map();
@@ -100,8 +89,8 @@ for (const provider of ["jianbin", "chksz:account"]) {
     const options = {
       now: () => now,
       storage,
-      settings: { ...settings, thirdPartyFallback: provider === "jianbin" },
-      apiKey: provider === "jianbin" ? "" : "chksz_test_key",
+      settings: { ...settings, thirdPartyFallback: provider === "bodian" },
+      apiKey: provider === "bodian" ? "" : "chksz_test_key",
     };
     const first = loadPlugin({ ...options, response: failure(429) });
     await outcome(first.handlers.musicUrl(song("seed")));
@@ -111,15 +100,15 @@ for (const provider of ["jianbin", "chksz:account"]) {
     const restored = loadPlugin({
       ...options,
       response: good,
-      jianbinResponse: jianbin,
+      bodianResponse: bodian,
     });
     const counts = [];
     for (const id of ["song1", "song2"]) {
       await outcome(restored.handlers.musicUrl(song(id)));
       await setImmediate();
       const count =
-        provider === "jianbin"
-          ? restored.jianbinRequests.length
+        provider === "bodian"
+          ? restored.bodianRequests.length
           : restored.requests.length;
       counts.push(count);
     }
@@ -130,7 +119,7 @@ for (const provider of ["jianbin", "chksz:account"]) {
     );
   });
 }
-for (const fallback of ["jianbin", "tx", "kg"]) {
+for (const fallback of ["bodian", "tx", "kg"]) {
   test(`L3-2 built concurrent wy half-open allows ${fallback} fallback`, async () => {
     const clock = manualClock(),
       gate = deferred(),
@@ -141,10 +130,10 @@ for (const fallback of ["jianbin", "tx", "kg"]) {
       ...clock,
       settings: {
         ...settings,
-        thirdPartyFallback: fallback === "jianbin",
+        thirdPartyFallback: fallback === "bodian",
         crossPlatformFallback: true,
       },
-      jianbinResponse: jianbin,
+      bodianResponse: bodian,
       response(url) {
         if (url.pathname === "/api/163_music") {
           wyRequests++;
@@ -188,8 +177,8 @@ for (const fallback of ["jianbin", "tx", "kg"]) {
     );
     assert.match(
       second.value.url,
-      fallback === "jianbin"
-        ? /www.jbsou.cn/
+      fallback === "bodian"
+        ? /bodian/
         : new RegExp(`/${fallback}\\.mp3$`),
     );
   });
@@ -519,7 +508,7 @@ test("L3-3 host cancellation releases half-open ChKSz permits without resetting 
   await outcome(host.handlers.musicUrl(song("retry")));
   assert.equal(state.breaker.inspect("chksz:account").failures, 2);
 });
-for (const fallback of ["jianbin", "tx", "kg"]) {
+for (const fallback of ["bodian", "tx", "kg"]) {
   test(`L3-2 availability/acquire race still allows ${fallback} fallback`, async () => {
     let now = Date.now() - 120_000,
       arrivals = 0,
@@ -531,10 +520,10 @@ for (const fallback of ["jianbin", "tx", "kg"]) {
       clock: () => now,
       settings: {
         ...settings,
-        thirdPartyFallback: fallback === "jianbin",
+        thirdPartyFallback: fallback === "bodian",
         crossPlatformFallback: true,
       },
-      jianbinResponse: jianbin,
+      bodianResponse: bodian,
       response(url) {
         if (url.pathname === "/api/163_music") {
           wyRequests++;
@@ -596,8 +585,8 @@ for (const fallback of ["jianbin", "tx", "kg"]) {
     );
     assert.match(
       result.value.url,
-      fallback === "jianbin"
-        ? /www.jbsou.cn/
+      fallback === "bodian"
+        ? /bodian/
         : new RegExp(`/${fallback}\\.mp3$`),
     );
   });
