@@ -77,11 +77,23 @@ export function createMetadata(runtime, sessions, { client, search }) {
           const seconds = parseDurationSeconds(
             candidate?.interval ?? candidate?.duration,
           );
+          const rawSinger =
+            candidate?.singer ?? candidate?.artist ?? candidate?.artists;
+          const singer = Array.isArray(rawSinger)
+            ? rawSinger
+                .map((item) => textOrEmpty(item?.name ?? item))
+                .filter(Boolean)
+                .join("/")
+            : textOrEmpty(rawSinger);
+          const rawAlbum = candidate?.album;
           return {
             id,
             name: textOrEmpty(candidate?.name),
-            singer: textOrEmpty(candidate?.singer),
-            album: textOrEmpty(candidate?.album),
+            singer,
+            album:
+              typeof rawAlbum === "string"
+                ? rawAlbum
+                : textOrEmpty(rawAlbum?.name),
             ...(seconds > 0 ? { durationMs: seconds * 1000 } : {}),
             cover: extractTextField(candidate, [
               "cover",

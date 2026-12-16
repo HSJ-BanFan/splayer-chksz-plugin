@@ -61,6 +61,43 @@ for (const [source, field, id] of [["wy", "id", "108390"], ["tx", "mid", "qq-mid
   });
 }
 
+test("host search accepts ChKSz songs envelope with artists and millisecond duration", async () => {
+  const host = loadPlugin({
+    response: {
+      status: 200,
+      body: {
+        code: 200,
+        msg: "success",
+        data: {
+          songs: [
+            {
+              id: 2737770311,
+              name: "珊瑚海",
+              artists: "香觅儿baby",
+              album: "香觅儿baby",
+              picUrl: "https://p3.music.126.net/example.jpg",
+              duration: 251454,
+            },
+          ],
+          total: 1,
+        },
+      },
+    },
+  });
+  const { list } = await host.handlers.musicSearch({
+    source: "wy",
+    keyword: "珊瑚海",
+    limit: 5,
+  });
+  assert.equal(list.length, 1);
+  assert.equal(list[0].id, "2737770311");
+  assert.equal(list[0].name, "珊瑚海");
+  assert.equal(list[0].singer, "香觅儿baby");
+  assert.equal(list[0].album, "香觅儿baby");
+  assert.equal(list[0].durationMs, 251454);
+  assert.equal(list[0].cover, "https://p3.music.126.net/example.jpg");
+});
+
 test("host QQ search falls back to Lite and musicPic uses the candidate's QQ mid", async () => {
   const host = loadPlugin({
     response: url => url.searchParams.has("msg") ? { status: 404, body: { msg: "search down" } }

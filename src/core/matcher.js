@@ -139,15 +139,26 @@ export const createTrackMatcher = () => ({
 export const trackMatcher = createTrackMatcher();
 
 export const normaliseCandidate = (candidate) => {
-  if (!isRecord(candidate) || textOrEmpty(candidate.singer)) return candidate;
-  const singer = textOrEmpty(candidate.artist || candidate.artists);
-  return singer ? { ...candidate, singer } : candidate;
+  if (!isRecord(candidate)) return candidate;
+  const rawSinger = candidate.singer ?? candidate.artist ?? candidate.artists;
+  const singer = Array.isArray(rawSinger)
+    ? rawSinger
+        .map((item) => textOrEmpty(item?.name ?? item))
+        .filter(Boolean)
+        .join("/")
+    : textOrEmpty(rawSinger);
+  return singer && singer !== candidate.singer
+    ? { ...candidate, singer }
+    : candidate;
 };
 
 export const extractCandidates = (body) => {
   for (const container of [body, body?.data, body?.result]) {
-    if (Array.isArray(container)) return container;
-    if (Array.isArray(container?.list)) return container.list;
+    if (Array.isArray(container)) return container.map(normaliseCandidate);
+    for (const key of ["list", "songs", "items"]) {
+      if (Array.isArray(container?.[key]))
+        return container[key].map(normaliseCandidate);
+    }
   }
   return [];
 };
