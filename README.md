@@ -10,6 +10,29 @@
 
 ---
 
+## 用安卓移动端快速体验
+
+**只想先体验，不想手动导入插件？** 可以直接安装
+[SPlayer-Next 安卓社区版（内置 ChKSz）](https://github.com/HSJ-BanFan/splayer-next-mobile-chksz)。
+这是基于 SPlayer-Next-Mobile 的独立社区构建，已内置并默认启用本插件，不是上游官方安装包。
+
+1. [下载最新正式版 APK](https://github.com/HSJ-BanFan/splayer-next-mobile-chksz/releases/latest)：大多数手机选择 **arm64-v8a**，不确定时选择 **universal**；[架构与安装指南](https://github.com/HSJ-BanFan/splayer-next-mobile-chksz/blob/main/README.zh-CN.md#安装) 中有固定下载链接，后续无需跟着版本号修改地址
+2. 安装后进入 **设置 → 插件**，确认 ChKSz 已启用；无需另行下载或导入本仓库的 `.js` 脚本
+3. 可先不填写 Key，保留默认开启的 **波点免费源兜底（酷我接口）**，在播放器的内置平台搜索页找到网易云 / QQ 音乐 / 酷狗曲目并尝试播放
+4. 要使用 ChKSz API 的解析、搜索等功能，再到 <https://api.chksz.com/login> 获取个人 Key，并在插件设置填写 **ChKSz API Key**；移动端不附带共享 Key
+
+**这两个项目各做什么？** 本仓库维护音源插件，移动端仓库提供播放器、界面与安卓安装包；
+把插件内置只是省去手动安装步骤，不改变「官方取址优先、插件兜底」的播放流程，也不会强制每首歌都经过插件。
+插件可在移动端停用；不使用插件仍可听本地音乐或连接自己的流媒体服务器。
+内置脚本通常随移动端应用更新，其版本不一定与本仓库最新提交同步。
+
+> 无 Key 可尝试免费兜底，不代表所有歌曲、全部音质或插件搜索都免 Key 可用。
+> 能否播放仍取决于匹配结果、第三方渠道、网络与播放器解码；仅播放你有权访问的内容。
+> 波点开启时会向酷我发送歌名、歌手及匹配后的歌曲 ID，不需要该渠道时可在插件设置关闭。
+> 若手机已安装上游官方版，因签名不同不能直接覆盖；请先备份重要数据，并阅读移动端安装指南中的签名说明。
+
+桌面端或需要自行导入脚本的用户，继续看 [30 秒上手](#30-秒上手桌面端手动导入)。
+
 ## v0.10.1 更新：兼容 ChKSz 搜索响应结构
 
 修复 ChKSz `/api/163_search` 返回 `data.songs`、`artists`、`picUrl` 与毫秒 `duration` 时搜索被判为空的问题；`musicSearch` 现在能正常返回网易云歌曲 ID、歌手、专辑、时长与封面。
@@ -42,15 +65,15 @@
 
 ## 它解决什么问题
 
-| 你遇到的 | 插件怎么做 |
-| --- | --- |
-| 会员歌曲、Hi-Res 歌曲放不出来 | 按 ChKSz 原生档位逐级解析，`hi-res` 直达超清母带 / master |
+| 你遇到的                       | 插件怎么做                                                     |
+| ------------------------------ | -------------------------------------------------------------- |
+| 会员歌曲、Hi-Res 歌曲放不出来  | 按 ChKSz 原生档位逐级解析，`hi-res` 直达超清母带 / master      |
 | 网易云**没版权**的歌点了没反应 | 按歌名、歌手、时长去 QQ 音乐和酷狗找同一首，改用那边的地址播放 |
-| 服务端给了地址，播放器却打不开 | **交付体检**：返回前先确认地址真能拉流，打不开就自动降一档 |
-| 额度被浪费光，连续听几首就全挂 | 智能请求复用 + 429 限流冷却 + 上游通道熔断，停止无效请求 |
-| 歌词、封面缺失 | 三平台歌词（含翻译、罗马音）与封面兜底 |
+| 服务端给了地址，播放器却打不开 | **交付体检**：返回前先确认地址真能拉流，打不开就自动降一档     |
+| 额度被浪费光，连续听几首就全挂 | 智能请求复用 + 429 限流冷却 + 上游通道熔断，停止无效请求       |
+| 歌词、封面缺失                 | 三平台歌词（含翻译、罗马音）与封面兜底                         |
 
-## 30 秒上手
+## 30 秒上手（桌面端手动导入）
 
 1. 从 GitHub 下载 [`dist/chksz.splayer-source.js`](./dist/chksz.splayer-source.js)
 2. 打开 SPlayer-Next → **设置 → 插件管理 → 本地导入**，选择该文件
@@ -63,20 +86,20 @@
 
 ## 支持范围
 
-| SPlayer 来源 | ChKSz 接口 | 平台 |
-| --- | --- | --- |
-| `wy` | `/api/163_music` | 网易云音乐 |
-| `tx` | `/api/qq_music` | QQ 音乐（按 `mid` 解析） |
-| `kg` | `/api/kugou_music` | 酷狗音乐（按 `id/hash` 解析） |
+| SPlayer 来源 | ChKSz 接口         | 平台                          |
+| ------------ | ------------------ | ----------------------------- |
+| `wy`         | `/api/163_music`   | 网易云音乐                    |
+| `tx`         | `/api/qq_music`    | QQ 音乐（按 `mid` 解析）      |
+| `kg`         | `/api/kugou_music` | 酷狗音乐（按 `id/hash` 解析） |
 
 支持 `lq` / `sq` / `hq` / `lossless` / `hi-res` 五种 SPlayer 音质等级，映射到 ChKSz 原生参数：
 
-| SPlayer 音质 | 网易云 `level` | QQ / 酷狗 `size` |
-| --- | --- | --- |
-| `hi-res` | `jymaster`（超清母带） | `master` |
-| `lossless` | `lossless` | `flac` |
-| `hq` / `sq` | `exhigh` | `320k` |
-| `lq` | `standard` | `128k` |
+| SPlayer 音质 | 网易云 `level`         | QQ / 酷狗 `size` |
+| ------------ | ---------------------- | ---------------- |
+| `hi-res`     | `jymaster`（超清母带） | `master`         |
+| `lossless`   | `lossless`             | `flac`           |
+| `hq` / `sq`  | `exhigh`               | `320k`           |
+| `lq`         | `standard`             | `128k`           |
 
 接口文档：[网易云音乐](https://api.chksz.com/docs/163_music.html) · [QQ 音乐](https://api.chksz.com/docs/qq_music.html) · [酷狗音乐](https://api.chksz.com/docs/kugou_music.html)
 
@@ -100,11 +123,11 @@
 
 「音质」在三层里含义不同，而且**不是一一对应**：
 
-| 层 | 取值 | 谁说了算 |
-| --- | --- | --- |
-| SPlayer 逻辑音质 | `lq` `sq` `hq` `lossless` `hi-res` | 播放器界面 |
-| ChKSz 原生档位 | 网易云 `level`：`standard` `exhigh` `lossless` `hires` `jyeffect` `sky` `jymaster`；QQ / 酷狗 `size`：`128k` `320k` `flac` `hires` `master` | 接口文档 |
-| CDN 实际交付 | 编码与码率（实测 128 / 320 kbps MP3、962 kbps FLAC、5667 kbps FLAC） | 响应体 `level`/`bitrate` 与文件头 |
+| 层               | 取值                                                                                                                                        | 谁说了算                          |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------- |
+| SPlayer 逻辑音质 | `lq` `sq` `hq` `lossless` `hi-res`                                                                                                          | 播放器界面                        |
+| ChKSz 原生档位   | 网易云 `level`：`standard` `exhigh` `lossless` `hires` `jyeffect` `sky` `jymaster`；QQ / 酷狗 `size`：`128k` `320k` `flac` `hires` `master` | 接口文档                          |
+| CDN 实际交付     | 编码与码率（实测 128 / 320 kbps MP3、962 kbps FLAC、5667 kbps FLAC）                                                                        | 响应体 `level`/`bitrate` 与文件头 |
 
 映射是多对一的：`hq` 与 `sq` 共用 `exhigh` / `320k`；`hi-res` 对应 `jymaster`（网易云）/ `master`（QQ、酷狗）/ `hires` / `sky` / `jyeffect` 五个不同事实。因此：
 
@@ -127,11 +150,11 @@ hires → lossless → exhigh → standard → jymaster（母带档兜底）
 
 SPlayer 的搜索结果会携带来源标识，插件不会根据歌名或 ID 猜平台：
 
-| SPlayer 来源 | `source` | ChKSz 解析接口 | 平台 ID |
-| --- | --- | --- | --- |
-| NCM 网易云 | `wy` | `/api/163_music` | 网易云 `id` |
-| QM QQ 音乐 | `tx` | `/api/qq_music` | QQ `mid` |
-| KG 酷狗 | `kg` | `/api/kugou_music` | 酷狗 `id/hash` |
+| SPlayer 来源 | `source` | ChKSz 解析接口     | 平台 ID        |
+| ------------ | -------- | ------------------ | -------------- |
+| NCM 网易云   | `wy`     | `/api/163_music`   | 网易云 `id`    |
+| QM QQ 音乐   | `tx`     | `/api/qq_music`    | QQ `mid`       |
+| KG 酷狗      | `kg`     | `/api/kugou_music` | 酷狗 `id/hash` |
 
 直接解析优先使用当前平台的精确 ID。ChKSz 文档规定：网易云使用 `id + level`，QQ 使用 `mid + size`，酷狗使用 `id + size`；QQ/酷狗的 `size` 不做别名或自动降级映射，因此音质降级由插件显式完成。详见 [网易云解析](https://api.chksz.com/docs/163_music.html)、[QQ 音乐](https://api.chksz.com/docs/qq_music.html)、[酷狗音乐](https://api.chksz.com/docs/kugou_music.html)。
 
@@ -169,17 +192,17 @@ SPlayer 的搜索结果会携带来源标识，插件不会根据歌名或 ID �
 
 ## 省配额配置
 
-| 配置 | 默认 | 行为与取舍 |
-| --- | --- | --- |
-| 智能请求复用（`smartCache`） | 开启 | 合并相同并发播放请求，复用有效地址、搜索结果和元数据，短暂跳过明确不可用的音质 |
-| 交付体检（`verifyDelivery`） | 开启 | 返回地址前取前几个字节确认能拉流（CDN 请求，不消耗 ChKSz 额度）；打不开就降一档 |
-| 可播放优先（`playableFirst`） | 关闭 | 默认母带优先；打开后先取 `hires`、无损等通用档位，把网易云母带/音效档排到最后 |
-| 省配额模式（`economyMode`） | 关闭 | 只试目标音质与标准音质；跨平台每个平台最多一个候选，总共最多四次实际请求 |
-| 允许为歌词和封面额外请求（`metadataFallback`） | 开启 | 关闭后只返回已有缓存里的歌词和封面，不再为这些动作单独调用接口 |
-| 主渠道不可用时跨平台兜底（`crossPlatformFallback`） | 开启 | 波点未成功时，搜索其他 ChKSz 平台并用目标平台 ID 解析；关闭后跳过 ChKSz 跨平台阶段 |
-| 波点免费源兜底（`thirdPartyFallback`） | 开启 | 向酷我发送歌曲检索词及匹配 ID；不需 ChKSz Key，支持无损 FLAC / 320k MP3 |
-| 高级渠道顺序（`fallbackChannelOrder`） | 空 | 逗号/换行分隔 ID；仅在同一阶段、同一隐私层级内重排 |
-| 高级禁用渠道（`disabledChannels`） | 空 | 逗号/换行分隔 ID；该渠道不发送任何请求，包括元数据和初始化 |
+| 配置                                                             | 默认 | 行为与取舍                                                                                                            |
+| ---------------------------------------------------------------- | ---- | --------------------------------------------------------------------------------------------------------------------- |
+| 智能请求复用（`smartCache`）                                     | 开启 | 合并相同并发播放请求，复用有效地址、搜索结果和元数据，短暂跳过明确不可用的音质                                        |
+| 交付体检（`verifyDelivery`）                                     | 开启 | 返回地址前取前几个字节确认能拉流（CDN 请求，不消耗 ChKSz 额度）；打不开就降一档                                       |
+| 可播放优先（`playableFirst`）                                    | 关闭 | 默认母带优先；打开后先取 `hires`、无损等通用档位，把网易云母带/音效档排到最后                                         |
+| 省配额模式（`economyMode`）                                      | 关闭 | 只试目标音质与标准音质；跨平台每个平台最多一个候选，总共最多四次实际请求                                              |
+| 允许为歌词和封面额外请求（`metadataFallback`）                   | 开启 | 关闭后只返回已有缓存里的歌词和封面，不再为这些动作单独调用接口                                                        |
+| 主渠道不可用时跨平台兜底（`crossPlatformFallback`）              | 开启 | 波点未成功时，搜索其他 ChKSz 平台并用目标平台 ID 解析；关闭后跳过 ChKSz 跨平台阶段                                    |
+| 波点免费源兜底（`thirdPartyFallback`）                           | 开启 | 向酷我发送歌曲检索词及匹配 ID；不需 ChKSz Key，支持无损 FLAC / 320k MP3                                               |
+| 高级渠道顺序（`fallbackChannelOrder`）                           | 空   | 逗号/换行分隔 ID；仅在同一阶段、同一隐私层级内重排                                                                    |
+| 高级禁用渠道（`disabledChannels`）                               | 空   | 逗号/换行分隔 ID；该渠道不发送任何请求，包括元数据和初始化                                                            |
 | ChKSz 搜索不可用时改用 QQ 音乐公开搜索（`directSearchFallback`） | 开启 | ChKSz 的 QQ 搜索失败或无结果时，用 QQ 音乐公开接口找 `mid` 再交给 ChKSz 解析；不消耗 ChKSz 额度，但依赖第三方公开接口 |
 
 更重视额度时，可打开省配额模式并关闭歌词/封面额外请求。省配额模式会跳过 `hires`、无损等中间探测档位，也可能跳过可播放的后续候选；它是显式取舍，不是"同样效果但保证更省"。
@@ -259,22 +282,22 @@ SPlayer 的插件设置保存在本机，修改设置后无需重新导入插件
 
 插件会检查 HTTP 状态和 JSON 响应体中的 `code`，并转换为 SPlayer 插件错误。HTTP 状态或响应体 `code` 在 `400`–`599` 时使用 `CHKSZ_HTTP_<code>`，其他非 `200` 响应体代码使用 `CHKSZ_API_<code>`；HTTP 成功但没有播放地址时使用 `CHKSZ_NO_URL`：
 
-| 错误码 | 含义 |
-| --- | --- |
-| `CHKSZ_HTTP_401` | Key 缺失、无效或登录失效 |
-| `CHKSZ_HTTP_402` | 额度耗尽；附响应头里的免费 / 付费剩余额度 |
-| `CHKSZ_HTTP_403` | 访问被禁止 |
-| `CHKSZ_HTTP_429` | 超过速率限制，并显示 `Retry-After` 和剩余额度 |
-| `CHKSZ_HTTP_503` | 服务暂不可用 |
-| `CHKSZ_RATE_LIMITED` | 处于限流冷却期，未发出请求，附带剩余秒数 |
-| `CHKSZ_CHANNEL_COOLDOWN` | 某个平台处于上游故障冷却期，未发出该平台请求 |
-| `CHKSZ_DELIVERY_UNUSABLE` | 整条阶梯的地址都通不过交付体检 |
-| `CHKSZ_TRACK_UNAVAILABLE` | 至少一个平台真正搜索过，但没有匹配到同一首歌 |
-| `CHKSZ_CROSS_PLATFORM_UNAVAILABLE` | 所有目标平台均未能完成搜索，附各通道故障或冷却状态 |
-| `CHKSZ_DIRECT_SEARCH_FAILED` | QQ 公开搜索网络、HTTP、业务或响应结构失败，或处于独立冷却 |
-| `CHKSZ_NETWORK_ERROR` / `CHKSZ_REQUEST_TIMEOUT` / `CHKSZ_RESOLUTION_TIMEOUT` | 网络异常 / 单次请求超时 / 整体解析超时 |
-| `CHKSZ_CROSS_PLATFORM_LIMIT` | ChKSz 跨平台阶段达到请求或时间上限，且波点关闭或未能成功兜底 |
-| `CHKSZ_CONFIG_MISSING` / `CHKSZ_CONFIG_INVALID` / `CHKSZ_CONFIG_CHANGED` | Key 缺失 / 格式错误 / 解析途中配置变化 |
+| 错误码                                                                       | 含义                                                         |
+| ---------------------------------------------------------------------------- | ------------------------------------------------------------ |
+| `CHKSZ_HTTP_401`                                                             | Key 缺失、无效或登录失效                                     |
+| `CHKSZ_HTTP_402`                                                             | 额度耗尽；附响应头里的免费 / 付费剩余额度                    |
+| `CHKSZ_HTTP_403`                                                             | 访问被禁止                                                   |
+| `CHKSZ_HTTP_429`                                                             | 超过速率限制，并显示 `Retry-After` 和剩余额度                |
+| `CHKSZ_HTTP_503`                                                             | 服务暂不可用                                                 |
+| `CHKSZ_RATE_LIMITED`                                                         | 处于限流冷却期，未发出请求，附带剩余秒数                     |
+| `CHKSZ_CHANNEL_COOLDOWN`                                                     | 某个平台处于上游故障冷却期，未发出该平台请求                 |
+| `CHKSZ_DELIVERY_UNUSABLE`                                                    | 整条阶梯的地址都通不过交付体检                               |
+| `CHKSZ_TRACK_UNAVAILABLE`                                                    | 至少一个平台真正搜索过，但没有匹配到同一首歌                 |
+| `CHKSZ_CROSS_PLATFORM_UNAVAILABLE`                                           | 所有目标平台均未能完成搜索，附各通道故障或冷却状态           |
+| `CHKSZ_DIRECT_SEARCH_FAILED`                                                 | QQ 公开搜索网络、HTTP、业务或响应结构失败，或处于独立冷却    |
+| `CHKSZ_NETWORK_ERROR` / `CHKSZ_REQUEST_TIMEOUT` / `CHKSZ_RESOLUTION_TIMEOUT` | 网络异常 / 单次请求超时 / 整体解析超时                       |
+| `CHKSZ_CROSS_PLATFORM_LIMIT`                                                 | ChKSz 跨平台阶段达到请求或时间上限，且波点关闭或未能成功兜底 |
+| `CHKSZ_CONFIG_MISSING` / `CHKSZ_CONFIG_INVALID` / `CHKSZ_CONFIG_CHANGED`     | Key 缺失 / 格式错误 / 解析途中配置变化                       |
 
 错误和日志会隐藏 API Key。插件不会对 `401`、`402`、`403`、`429` 无限重试。三个平台仅对明确表示音质不可用的 `404` 尝试较低音质，逻辑降级顺序为 `hi-res` → `lossless` → `hq` → `sq` → `lq`；由于 ChKSz 将 `hq` 和 `sq` 映射到同一个原生音质，相同的 API 音质不会重复请求。
 
@@ -304,27 +327,30 @@ npm run check:dist     # 内存重打包与已提交产物字节一致
 npm run check:artifact # 产物在最小 VM 中注册并解析
 ```
 
-| 测试文件 | 覆盖 |
-| --- | --- |
-| `test/plugin.test.js` | 请求参数、音质映射、歌词解析、错误处理 |
-| `test/cross-platform.test.js` | 三个平台的跨平台匹配、候选校验与配置开关 |
-| `test/source-routing.test.js` | 来源专用 ID 与接口路由 |
-| `test/upstream-fallback.test.js` | 上游故障后的目标平台搜索与重新解析 |
-| `test/compatibility-matrix.test.js` | 三来源 × 五音质、多歌手与上游超时场景 |
-| `test/quota-routing.test.js` | 实际请求数、缓存失效、配置切换、并发复用、省配额模式 |
-| `test/upstream-resilience.test.js` | 429 限流冷却、上游通道熔断、"服务端故障 vs 未匹配" |
-| `test/metadata-search.test.js` | 独立歌曲封面、宿主搜索动作、平台 ID、毫秒时长、缓存与元数据开关 |
-| `test/direct-search.test.js` | Lite 请求和候选校验、三类冷却隔离、缓存、取消与超时、Key 脱敏 |
-| `test/delivery-probe.test.js` | 交付体检：降级、缓存、关闭、宿主不支持时放行 |
-| `test/bodian-fallback.test.js` | 波点默认开启、严格匹配、FLAC / MP3 梯队、会话解锁并发与重试、缓存、预算、退避、取消及 ChKSz 超时 |
-| `test/unit/bodian-md5.test.js` | RFC 1321 向量、UTF-8 与纯 JS 最小 VM、波点查询排序签名 |
-| `test/fallback-coordinator.test.js` | 兜底阶段调度：provider 注册顺序、启用开关、结果采纳与三类失败分流 |
-| `test/provider-routing.test.js` | 无 Key 默认兜底、401/402/403/429 隔离、默认值插入、显式关闭与配置代际 |
-| `test/unit/` | matcher、router、session、熔断半开并发、候选不重置、持久化缺失/失败/过期数据与预算隔离 |
+| 测试文件                            | 覆盖                                                                                             |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `test/plugin.test.js`               | 请求参数、音质映射、歌词解析、错误处理                                                           |
+| `test/cross-platform.test.js`       | 三个平台的跨平台匹配、候选校验与配置开关                                                         |
+| `test/source-routing.test.js`       | 来源专用 ID 与接口路由                                                                           |
+| `test/upstream-fallback.test.js`    | 上游故障后的目标平台搜索与重新解析                                                               |
+| `test/compatibility-matrix.test.js` | 三来源 × 五音质、多歌手与上游超时场景                                                            |
+| `test/quota-routing.test.js`        | 实际请求数、缓存失效、配置切换、并发复用、省配额模式                                             |
+| `test/upstream-resilience.test.js`  | 429 限流冷却、上游通道熔断、"服务端故障 vs 未匹配"                                               |
+| `test/metadata-search.test.js`      | 独立歌曲封面、宿主搜索动作、平台 ID、毫秒时长、缓存与元数据开关                                  |
+| `test/direct-search.test.js`        | Lite 请求和候选校验、三类冷却隔离、缓存、取消与超时、Key 脱敏                                    |
+| `test/delivery-probe.test.js`       | 交付体检：降级、缓存、关闭、宿主不支持时放行                                                     |
+| `test/bodian-fallback.test.js`      | 波点默认开启、严格匹配、FLAC / MP3 梯队、会话解锁并发与重试、缓存、预算、退避、取消及 ChKSz 超时 |
+| `test/unit/bodian-md5.test.js`      | RFC 1321 向量、UTF-8 与纯 JS 最小 VM、波点查询排序签名                                           |
+| `test/fallback-coordinator.test.js` | 兜底阶段调度：provider 注册顺序、启用开关、结果采纳与三类失败分流                                |
+| `test/provider-routing.test.js`     | 无 Key 默认兜底、401/402/403/429 隔离、默认值插入、显式关闭与配置代际                            |
+| `test/unit/`                        | matcher、router、session、熔断半开并发、候选不重置、持久化缺失/失败/过期数据与预算隔离           |
 
 ## 分发方式
 
-v0.10.0 面向个人使用与 GitHub 直接下载导入，不走 SPlayer 官方插件市场。
+本插件可从 GitHub 下载脚本后自行导入，不走 SPlayer 官方插件市场。
+也可安装 [内置 ChKSz 的安卓社区版](https://github.com/HSJ-BanFan/splayer-next-mobile-chksz/releases/latest) 快速体验，
+无需手动导入；内置插件随该移动端应用分发与更新，相关许可见移动端的
+[第三方声明](https://github.com/HSJ-BanFan/splayer-next-mobile-chksz/blob/main/THIRD_PARTY_NOTICES.md)。
 
 ## 许可与免责声明
 
