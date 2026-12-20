@@ -1,6 +1,6 @@
 # SPlayer ChKSz Feature Map
 
-Source baseline: v0.10.1 Bodian fallback, updated on 2026-12-19. This map describes registered actions and settings; SPlayer decides when to invoke the plugin.
+Source baseline: v0.10.2 WebView timer compatibility, updated on 2026-12-20. This map describes registered actions and settings; SPlayer decides when to invoke the plugin.
 
 Every `T` below means `npm test`, with linked files identifying the relevant assertions. Unit tests import the modules directly; host integrations run the built distribution in a VM through [loadPlugin](../../../../test/plugin-host.js). HTTP responses, playback addresses, settings, time, and host actions are synthetic. No real account is needed.
 

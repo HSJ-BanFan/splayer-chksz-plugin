@@ -9,5 +9,5 @@ export const createPluginBanner = (version) => `/**
  * @grant       network
  * @apiLevel    2
  * @updateUrl   https://raw.githubusercontent.com/HSJ-BanFan/splayer-chksz-plugin/main/dist/chksz.splayer-source.js
- * @changelog   兼容 ChKSz 网易云搜索 data.songs 响应与 artists 字段；波点（酷我接口）免费无损默认开启：QQ / 酷狗波点优先、网易云 ChKSz 优先，持久化熔断并收紧 QQ / 酷狗超时
+ * @changelog   修复 Android WebView / Chromium 路由计时器触发 Illegal invocation，恢复播放地址、歌词、封面与搜索解析，兼容沙箱注入计时器
  */`;

@@ -20,6 +20,10 @@ export const SOURCE_ROUTES = {
   tx: THIRD_PARTY_FIRST_ROUTES,
   kg: THIRD_PARTY_FIRST_ROUTES,
 };
+const DEFAULT_TIMERS = {
+  setTimeout: (...args) => setTimeout(...args),
+  clearTimeout: (...args) => clearTimeout(...args),
+};
 export function createRouter({
   runtime,
   sessions,
@@ -29,7 +33,7 @@ export function createRouter({
   clock = Date.now,
   totalBudget = 18_000,
   totalRequests = 64,
-  timers = { setTimeout, clearTimeout },
+  timers = DEFAULT_TIMERS,
 }) {
   validateProviders(providers);
   const ordered = (config, tier) =>

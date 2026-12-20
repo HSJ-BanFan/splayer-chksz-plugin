@@ -1,9 +1,97 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { loadPlugin } from "./plugin-host.js";
+import { loadPlugin, pluginSource } from "./plugin-host.js";
 import { loadModulePlugin } from "./module-host.js";
 import { SOURCE_POLICIES as sourcePolicies } from "../src/providers/chksz/policies.js";
+
+for (const mode of ["sloppy VM", "strict VM", "strict lexical sandbox"]) {
+  test(`built artifact uses WebView timer receivers in ${mode}`, async () => {
+    const pending = new Set();
+    const scheduled = [];
+    const cleared = [];
+    const brandedTimers = `
+      const timerGlobal = globalThis;
+      const hostSetTimeout = setTimeout;
+      const hostClearTimeout = clearTimeout;
+      globalThis.setTimeout = function (callback, delay) {
+        "use strict";
+        if (this !== undefined && this !== timerGlobal)
+          throw new TypeError("Illegal invocation");
+        return hostSetTimeout(callback, delay);
+      };
+      globalThis.clearTimeout = function (id) {
+        "use strict";
+        if (this !== undefined && this !== timerGlobal)
+          throw new TypeError("Illegal invocation");
+        return hostClearTimeout(id);
+      };
+    `;
+    const sourceText = mode === "strict lexical sandbox"
+      ? `${brandedTimers}
+        const sandboxSetTimeout = setTimeout;
+        const sandboxClearTimeout = clearTimeout;
+        globalThis.setTimeout = globalThis.clearTimeout = () => {
+          throw new Error("Sandbox must use injected lexical timers");
+        };
+        new Function("splayer", "setTimeout", "clearTimeout",
+          ${JSON.stringify(`"use strict";\n${pluginSource}`)}
+        )(splayer, sandboxSetTimeout, sandboxClearTimeout);
+      `
+      : `${mode === "strict VM" ? '"use strict";\n' : ""}${brandedTimers}${pluginSource}`;
+    const { handlers } = loadPlugin({
+      sourceText,
+      timers: {
+        setTimeout(callback, delay) {
+          assert.equal(typeof callback, "function");
+          assert.ok(delay > 0);
+          const id = scheduled.length + 1;
+          scheduled.push(id);
+          pending.add(id);
+          return id;
+        },
+        clearTimeout(id) {
+          assert.ok(scheduled.includes(id));
+          pending.delete(id);
+          cleared.push(id);
+        },
+      },
+      response: (url) => {
+        const bodies = {
+          "/api/163_music": { url: "https://cdn.example.test/song.mp3" },
+          "/api/163_lyric": { lrc: { lyric: "[00:01.00]Song" } },
+          "/api/163_search": { data: { songs: [{ id: 123, name: "Song" }] } },
+        };
+        assert.ok(bodies[url.pathname], url.pathname);
+        return { status: 200, body: bodies[url.pathname] };
+      },
+      directSearchResponse: {
+        status: 200,
+        body: { code: 200, songs: [{
+          id: 123, album: { picUrl: "https://cdn.example.test/cover.jpg" },
+        }] },
+      },
+    });
+    const song = { source: "wy", quality: "hq", musicInfo: { id: "123" } };
+    const actions = [
+      ["musicUrl", song, (result) => assert.equal(result.url, "https://cdn.example.test/song.mp3")],
+      ["musicLyric", song, (result) => assert.equal(result.lyric, "[00:01.00]Song")],
+      ["musicPic", song, (result) => assert.equal(result.url, "https://cdn.example.test/cover.jpg")],
+      ["musicSearch", { source: "wy", keyword: "Song" }, (result) => {
+        assert.equal(result.list.length, 1);
+        assert.equal(result.list[0].id, "123");
+        assert.equal(result.list[0].name, "Song");
+      }],
+    ];
+    for (const [action, input, verify] of actions) {
+      const before = scheduled.length;
+      verify(await handlers[action](input));
+      assert.ok(scheduled.length > before, `${action} must schedule timers`);
+      assert.equal(pending.size, 0, `${action} must clear all timers`);
+      assert.deepEqual(new Set(cleared), new Set(scheduled));
+    }
+  });
+}
 
 test("router exposes playback and metadata capabilities and normalizes nested URL expiry", async () => {
   const { router } = loadModulePlugin({
