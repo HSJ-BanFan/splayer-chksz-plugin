@@ -33,6 +33,10 @@
 
 桌面端或需要自行导入脚本的用户，继续看 [30 秒上手](#30-秒上手桌面端手动导入)。
 
+## v0.10.2 更新：修复 Android WebView 计时器调用
+
+修复 Android WebView / Chromium 中路由计时器触发 `TypeError: Illegal invocation`，导致播放地址、歌词、封面与搜索解析失败的问题；同时保持与 SPlayer 沙箱注入计时器的兼容性。
+
 ## v0.10.1 更新：兼容 ChKSz 搜索响应结构
 
 修复 ChKSz `/api/163_search` 返回 `data.songs`、`artists`、`picUrl` 与毫秒 `duration` 时搜索被判为空的问题；`musicSearch` 现在能正常返回网易云歌曲 ID、歌手、专辑、时长与封面。

@@ -21,6 +21,62 @@ const fake = (id, tier, behavior, extra = {}) => ({
   ...extra,
 });
 
+test("default router timers accept WebView receivers and clear every action timer", async () => {
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+  const pending = new Set();
+  const scheduled = [];
+  const cleared = [];
+  globalThis.setTimeout = function (callback, delay) {
+    if (this !== undefined && this !== globalThis)
+      throw new TypeError("Illegal invocation");
+    assert.equal(typeof callback, "function");
+    assert.ok(delay > 0);
+    const id = scheduled.length + 1;
+    scheduled.push(id);
+    pending.add(id);
+    return id;
+  };
+  globalThis.clearTimeout = function (id) {
+    if (this !== undefined && this !== globalThis)
+      throw new TypeError("Illegal invocation");
+    assert.ok(pending.delete(id));
+    cleared.push(id);
+  };
+  try {
+    const results = {
+      musicUrl: { url: "https://cdn.example.test/song.mp3", quality: "hq" },
+      musicLyric: { lyric: "[00:01.00]Song" },
+      musicPic: { url: "https://cdn.example.test/cover.jpg" },
+      musicSearch: { list: [{ id: "123", name: "Song" }] },
+    };
+    const h = loadModulePlugin({
+      providers: [fake("p", "primary", () => results.musicUrl, {
+        managesServiceBreakers: true,
+        capabilities: {
+          resolveUrl: () => results.musicUrl,
+          lyric: () => results.musicLyric,
+          cover: () => results.musicPic,
+          search: () => results.musicSearch,
+        },
+      })],
+    });
+    for (const [action, expected] of Object.entries(results)) {
+      const before = scheduled.length;
+      const input = action === "musicSearch"
+        ? { source: "wy", keyword: "Song" }
+        : song;
+      assert.deepEqual(await h.handlers[action](input), expected);
+      assert.equal(scheduled.length, before + 1);
+      assert.deepEqual(cleared, scheduled);
+      assert.equal(pending.size, 0);
+    }
+  } finally {
+    globalThis.setTimeout = originalSetTimeout;
+    globalThis.clearTimeout = originalClearTimeout;
+  }
+});
+
 test("order overrides cannot cross stage or privacy-tier boundaries", async () => {
   const calls = [];
   const providers = [
@@ -124,10 +180,12 @@ test("global timeout terminates a provider that ignores its deadline", async () 
   let timerId = 0;
   const timers = {
     setTimeout(callback) {
+      assert.equal(this, timers);
       callbacks.set(++timerId, callback);
       return timerId;
     },
     clearTimeout(id) {
+      assert.equal(this, timers);
       callbacks.delete(id);
     },
   };
