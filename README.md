@@ -351,7 +351,7 @@ npm run check:artifact # 产物在最小 VM 中注册并解析
 
 ## 分发方式
 
-本插件可从 GitHub 下载脚本后自行导入，不走 SPlayer 官方插件市场。
+本插件已在 SPlayer 官方插件市场上架，也支持从 GitHub 下载脚本后自行导入。
 也可安装 [内置 ChKSz 的安卓社区版](https://github.com/HSJ-BanFan/splayer-next-mobile-chksz/releases/latest) 快速体验，
 无需手动导入；内置插件随该移动端应用分发与更新，相关许可见移动端的
 [第三方声明](https://github.com/HSJ-BanFan/splayer-next-mobile-chksz/blob/main/THIRD_PARTY_NOTICES.md)。
