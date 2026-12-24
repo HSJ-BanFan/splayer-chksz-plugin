@@ -1,0 +1,87 @@
+name: Sync Mobile Builtin Plugin
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - dist/chksz.splayer-source.js
+      - LICENSE
+      - package.json
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Source git ref to sync (default current commit/tag)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-mobile-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dispatch:
+    name: Trigger mobile repository sync
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve sync metadata
+        id: meta
+        env:
+          INPUT_REF: ${{ inputs.ref }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./package.json').version")"
+          REF="${INPUT_REF:-${RELEASE_TAG:-$GITHUB_SHA}}"
+          {
+            echo "version=$VERSION"
+            echo "ref=$REF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Dispatch sync event to splayer-next-mobile-chksz
+        env:
+          MOBILE_SYNC_TOKEN: ${{ secrets.MOBILE_SYNC_TOKEN }}
+          TARGET_REPO: HSJ-BanFan/splayer-next-mobile-chksz
+          SYNC_REF: ${{ steps.meta.outputs.ref }}
+          SYNC_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "$MOBILE_SYNC_TOKEN" ]; then
+            echo "::notice::MOBILE_SYNC_TOKEN is not configured; skipping instant repository_dispatch to $TARGET_REPO. Scheduled and manual sync workflows in $TARGET_REPO still work without it."
+            exit 0
+          fi
+
+          PAYLOAD="$(node -e '
+            console.log(JSON.stringify({
+              event_type: "sync-chksz-plugin",
+              client_payload: {
+                ref: process.env.SYNC_REF,
+                version: process.env.SYNC_VERSION,
+                source_repo: process.env.GITHUB_REPOSITORY,
+              },
+            }));
+          ')"
+
+          HTTP_CODE="$(curl -sS -o /tmp/dispatch-resp.txt -w '%{http_code}' \
+            -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $MOBILE_SYNC_TOKEN" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/$TARGET_REPO/dispatches" \
+            -d "$PAYLOAD")"
+
+          if [ "$HTTP_CODE" != "204" ]; then
+            echo "::error::Failed to dispatch sync-chksz-plugin to $TARGET_REPO (HTTP $HTTP_CODE)"
+            cat /tmp/dispatch-resp.txt
+            exit 1
+          fi
+
+          echo "Dispatched sync-chksz-plugin (v$SYNC_VERSION @ $SYNC_REF) to $TARGET_REPO"
